@@ -26,6 +26,7 @@ pub struct AppStore {
     pub profiles: Vec<String>,
     pub openrgb_available: bool,
     pub hardware_refreshing: bool,
+    pub hardware_generation: u64,
     pub activity: Vec<ActivityEntry>,
     pub last_event_summary: String,
 }
@@ -43,6 +44,7 @@ impl AppStore {
             profiles: Vec::new(),
             openrgb_available: openrgb::is_available(),
             hardware_refreshing: false,
+            hardware_generation: 0,
             activity: Vec::new(),
             last_event_summary: "Watchers active".to_string(),
         }
@@ -91,6 +93,97 @@ impl AppStore {
         self.activity.clear();
         cx.notify();
     }
+
+    /// Optimistically update cached `current_hex` on discovered devices/zones after an action succeeds.
+    pub fn apply_cached_action_colors(
+        &mut self,
+        action: &RgbAction,
+        target: &DeviceTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        match action {
+            RgbAction::TurnOff => {
+                let black = Some("000000".to_string());
+                changed |= self.set_cached_target_hex(target, &black);
+            }
+            RgbAction::SetColor { hex, percent } => {
+                let effective = parse_hex_rgb(hex).map(|(r, g, b)| {
+                    let (sr, sg, sb) = if *percent >= 100 {
+                        (r, g, b)
+                    } else {
+                        scale_rgb_brightness(r, g, b, *percent)
+                    };
+                    crate::model::format_rgb_hex(sr, sg, sb)
+                });
+                if effective.is_some() {
+                    changed |= self.set_cached_target_hex(target, &effective);
+                }
+            }
+            RgbAction::SetZoneColors { assignments } => {
+                for a in assignments {
+                    let hex_opt = if a.turn_off {
+                        Some("000000".to_string())
+                    } else {
+                        parse_hex_rgb(&a.hex).map(|(r, g, b)| {
+                            let (sr, sg, sb) = if a.percent >= 100 {
+                                (r, g, b)
+                            } else {
+                                scale_rgb_brightness(r, g, b, a.percent)
+                            };
+                            crate::model::format_rgb_hex(sr, sg, sb)
+                        })
+                    };
+                    if let Some(dev) = self.devices.iter_mut().find(|d| d.id == a.device_id) {
+                        for z in &mut dev.zones {
+                            if a.zone_id.is_none() || a.zone_id == Some(z.id) {
+                                if z.leds_count > 0 || z.current_hex.is_some() {
+                                    z.current_hex = hex_opt.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RgbAction::LoadProfile { .. } => {}
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn set_cached_target_hex(&mut self, target: &DeviceTarget, hex: &Option<String>) -> bool {
+        let mut changed = false;
+        match target {
+            DeviceTarget::All => {
+                for dev in &mut self.devices {
+                    for z in &mut dev.zones {
+                        if z.leds_count > 0 || z.current_hex.is_some() {
+                            z.current_hex = hex.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            DeviceTarget::Specific { ids, zones } => {
+                for dev in &mut self.devices {
+                    let whole = ids.contains(&dev.id);
+                    for z in &mut dev.zones {
+                        let matched = whole
+                            || zones
+                                .iter()
+                                .any(|zt| zt.device_id == dev.id && zt.zone_id == z.id);
+                        if matched && (z.leds_count > 0 || z.current_hex.is_some()) {
+                            z.current_hex = hex.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Trigger an asynchronous OpenRGB device + profile discovery and update `AppStore`.
@@ -119,6 +212,7 @@ pub fn refresh_hardware_async(
                 s.openrgb_available = available;
                 s.devices = devices;
                 s.profiles = profiles;
+                s.hardware_generation = s.hardware_generation.wrapping_add(1);
                 cx.notify();
             });
 
@@ -154,6 +248,8 @@ pub fn execute_action_async(
     cx: &mut App,
 ) {
     let action_label = action.summary();
+    let action_cache = action.clone();
+    let target_cache = target.clone();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (timestamp, res) = cx
@@ -168,6 +264,9 @@ pub fn execute_action_async(
         cx.update(|cx| {
             let err_opt = res.as_ref().err().cloned();
             store.update(cx, |s, cx| {
+                if res.is_ok() {
+                    s.apply_cached_action_colors(&action_cache, &target_cache, cx);
+                }
                 s.record_activity(
                     timestamp,
                     rule_name.clone(),
@@ -183,6 +282,68 @@ pub fn execute_action_async(
                     Ok(()) => {
                         window.push_notification(
                             Notification::success(format!("{rule_name}: {action_label}")),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        window.push_notification(Notification::error(e), cx);
+                    }
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+/// Resize an OpenRGB zone asynchronously, update the cached device in `AppStore`, and push a toast.
+pub fn resize_zone_async(
+    store: Entity<AppStore>,
+    window: Option<gpui_kit::AnyWindowHandle>,
+    device_id: u32,
+    zone_id: u32,
+    zone_label: String,
+    new_size: u32,
+    cx: &mut App,
+) {
+    let action_label = format!(
+        "Resize to {new_size} LED{}",
+        if new_size == 1 { "" } else { "s" }
+    );
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (timestamp, res) = cx
+            .background_executor()
+            .spawn(async move {
+                let res = openrgb::resize_zone(device_id, zone_id, new_size);
+                let timestamp = Local::now().format("%H:%M:%S").to_string();
+                (timestamp, res)
+            })
+            .await;
+
+        cx.update(|cx| {
+            let err_opt = res.as_ref().err().cloned();
+            store.update(cx, |s, cx| {
+                if let Ok(ref updated_dev) = res {
+                    if let Some(slot) = s.devices.iter_mut().find(|d| d.id == updated_dev.id) {
+                        *slot = updated_dev.clone();
+                    }
+                    s.hardware_generation = s.hardware_generation.wrapping_add(1);
+                }
+                s.record_activity(
+                    timestamp,
+                    zone_label.clone(),
+                    "Zone Resize".to_string(),
+                    action_label.clone(),
+                    err_opt.clone(),
+                    cx,
+                );
+            });
+
+            if let Some(win) = window {
+                let _ = win.update(cx, |_, window, cx| match res {
+                    Ok(_) => {
+                        window.push_notification(
+                            Notification::success(format!("{zone_label}: {action_label}")),
                             cx,
                         );
                     }

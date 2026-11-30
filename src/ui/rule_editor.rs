@@ -23,8 +23,8 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::model::{
-    DeviceTarget, RgbAction, Rule, Trigger, format_rgb_hex, normalize_hex, parse_hex_rgb,
-    parse_time_hhmm, scale_rgb_brightness,
+    DeviceTarget, RgbAction, Rule, Trigger, ZoneColorAssignment, ZoneTarget, format_rgb_hex,
+    normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness, zone_display_label,
 };
 use crate::openrgb;
 use crate::ui::state::{
@@ -61,6 +61,17 @@ const LED_PRESETS: &[(&str, &str)] = &[
 
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+struct EditorZoneRow {
+    row_id: usize,
+    device_id: u32,
+    zone_id: Option<u32>,
+    hex: String,
+    percent: u8,
+    turn_off: bool,
+    picker: Entity<ColorPickerState>,
+    _sub: Subscription,
+}
+
 pub struct RuleEditorView {
     store: Entity<AppStore>,
     editing_rule_id: Option<String>,
@@ -82,9 +93,12 @@ pub struct RuleEditorView {
     color_hex: String,
     brightness: u8,
     selected_profile: String,
+    zone_rows: Vec<EditorZoneRow>,
+    next_zone_row_id: usize,
 
     specific_devices: bool,
     selected_device_ids: HashSet<u32>,
+    selected_zone_targets: HashSet<ZoneTarget>,
 
     error_message: Option<String>,
     info_message: Option<String>,
@@ -211,27 +225,39 @@ impl RuleEditorView {
             .cloned()
             .unwrap_or_default();
 
-        let (action_tab, color_hex, brightness, selected_profile) = match existing
-            .as_ref()
-            .map(|r| &r.action)
-        {
-            Some(RgbAction::TurnOff) | None => (0, "6366F1".to_string(), 100u8, default_profile),
-            Some(RgbAction::SetColor { hex, percent }) => (
-                1,
-                normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
-                (*percent).clamp(1, 100),
-                default_profile,
-            ),
-            Some(RgbAction::LoadProfile { name }) => (2, "6366F1".to_string(), 100u8, name.clone()),
-        };
+        let (action_tab, color_hex, brightness, selected_profile, initial_assignments) =
+            match existing.as_ref().map(|r| &r.action) {
+                Some(RgbAction::TurnOff) | None => {
+                    (0, "6366F1".to_string(), 100u8, default_profile, Vec::new())
+                }
+                Some(RgbAction::SetColor { hex, percent }) => (
+                    1,
+                    normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
+                    (*percent).clamp(1, 100),
+                    default_profile,
+                    Vec::new(),
+                ),
+                Some(RgbAction::SetZoneColors { assignments }) => (
+                    2,
+                    "6366F1".to_string(),
+                    100u8,
+                    default_profile,
+                    assignments.clone(),
+                ),
+                Some(RgbAction::LoadProfile { name }) => {
+                    (3, "6366F1".to_string(), 100u8, name.clone(), Vec::new())
+                }
+            };
 
-        let (specific_devices, selected_device_ids) = match existing
-            .as_ref()
-            .map(|r| &r.device_target)
-        {
-            Some(DeviceTarget::Specific { ids }) => (true, ids.iter().copied().collect()),
-            _ => (false, HashSet::new()),
-        };
+        let (specific_devices, selected_device_ids, selected_zone_targets) =
+            match existing.as_ref().map(|r| &r.device_target) {
+                Some(DeviceTarget::Specific { ids, zones }) => (
+                    true,
+                    ids.iter().copied().collect(),
+                    zones.iter().cloned().collect(),
+                ),
+                _ => (false, HashSet::new(), HashSet::new()),
+            };
 
         let name_input = cx.new(|cx| {
             let s = InputState::new(window, cx)
@@ -295,7 +321,7 @@ impl RuleEditorView {
             },
         ));
 
-        Self {
+        let mut view = Self {
             store,
             editing_rule_id,
             editing_rule_enabled,
@@ -313,13 +339,105 @@ impl RuleEditorView {
             color_hex,
             brightness,
             selected_profile,
+            zone_rows: Vec::new(),
+            next_zone_row_id: 0,
             specific_devices,
             selected_device_ids,
+            selected_zone_targets,
             error_message: None,
             info_message: None,
             testing_action: false,
             _subscriptions: subscriptions,
+        };
+
+        for a in initial_assignments {
+            let hex = normalize_hex(&a.hex).unwrap_or_else(|| "6366F1".to_string());
+            view.push_zone_row(
+                a.device_id,
+                a.zone_id,
+                hex,
+                a.percent.clamp(1, 100),
+                a.turn_off,
+                window,
+                cx,
+            );
         }
+
+        view
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_zone_row(
+        &mut self,
+        device_id: u32,
+        zone_id: Option<u32>,
+        hex: String,
+        percent: u8,
+        turn_off: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .zone_rows
+            .iter()
+            .any(|r| r.device_id == device_id && r.zone_id == zone_id)
+        {
+            return;
+        }
+        let row_id = self.next_zone_row_id;
+        self.next_zone_row_id += 1;
+
+        let initial_hsla = hex_to_hsla(&hex);
+        let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_hsla));
+        let sub = cx.subscribe(&picker, move |this, _, event: &ColorPickerEvent, cx| {
+            let ColorPickerEvent::Change(Some(hsla)) = event else {
+                return;
+            };
+            if let Some(row) = this.zone_rows.iter_mut().find(|r| r.row_id == row_id) {
+                row.hex = hsla_to_hex(*hsla);
+                row.turn_off = false;
+                cx.notify();
+            }
+        });
+        self.zone_rows.push(EditorZoneRow {
+            row_id,
+            device_id,
+            zone_id,
+            hex,
+            percent,
+            turn_off,
+            picker,
+            _sub: sub,
+        });
+    }
+
+    fn add_all_zones_for_device(
+        &mut self,
+        device_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zones = self
+            .store
+            .read(cx)
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.zones.clone())
+            .unwrap_or_default();
+
+        const DEFAULTS: [&str; 6] = ["EF4444", "06B6D4", "8B5CF6", "22C55E", "F59E0B", "EC4899"];
+        for (i, z) in zones.into_iter().enumerate() {
+            let initial_hex = z
+                .current_hex
+                .as_deref()
+                .filter(|h| !h.eq_ignore_ascii_case("000000"))
+                .and_then(normalize_hex)
+                .unwrap_or_else(|| DEFAULTS[i % DEFAULTS.len()].to_string());
+            self.push_zone_row(device_id, Some(z.id), initial_hex, 100, false, window, cx);
+        }
+        self.error_message = None;
+        cx.notify();
     }
 
     fn add_current_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -445,9 +563,37 @@ impl RuleEditorView {
                 })
             }
             2 => {
+                if self.zone_rows.is_empty() {
+                    return Err(
+                        "Add at least one device or RGB zone color assignment before continuing."
+                            .into(),
+                    );
+                }
+                let mut assignments = Vec::with_capacity(self.zone_rows.len());
+                for row in &self.zone_rows {
+                    let hex = if row.turn_off {
+                        "000000".to_string()
+                    } else {
+                        normalize_hex(&row.hex).ok_or_else(|| {
+                            format!("Invalid hex color \"{}\" on device #{}", row.hex, row.device_id)
+                        })?
+                    };
+                    assignments.push(ZoneColorAssignment {
+                        device_id: row.device_id,
+                        zone_id: row.zone_id,
+                        hex,
+                        percent: row.percent.clamp(1, 100),
+                        turn_off: row.turn_off,
+                    });
+                }
+                Ok(RgbAction::SetZoneColors { assignments })
+            }
+            3 => {
                 let name = self.selected_profile.trim().to_string();
                 if name.is_empty() {
-                    return Err("Select an OpenRGB profile first (or create one in OpenRGB).".into());
+                    return Err(
+                        "Select an OpenRGB profile first (or create one in OpenRGB).".into(),
+                    );
                 }
                 Ok(RgbAction::LoadProfile { name })
             }
@@ -456,15 +602,25 @@ impl RuleEditorView {
     }
 
     fn build_target(&self) -> Result<DeviceTarget, String> {
-        if !self.specific_devices {
+        // Zone Colors carries explicit per-row targets; Load Profile applies a full OpenRGB profile.
+        if self.action_tab == 2 || self.action_tab == 3 || !self.specific_devices {
             return Ok(DeviceTarget::All);
         }
         let mut ids: Vec<u32> = self.selected_device_ids.iter().copied().collect();
         ids.sort_unstable();
-        if ids.is_empty() {
-            return Err("Select at least one target device, or switch to All Devices.".into());
+        let mut zones: Vec<ZoneTarget> = self
+            .selected_zone_targets
+            .iter()
+            .filter(|z| !self.selected_device_ids.contains(&z.device_id))
+            .cloned()
+            .collect();
+        zones.sort();
+        if ids.is_empty() && zones.is_empty() {
+            return Err(
+                "Select at least one target device or RGB zone, or switch to All Devices.".into(),
+            );
         }
-        Ok(DeviceTarget::Specific { ids })
+        Ok(DeviceTarget::Specific { ids, zones })
     }
 
     fn run_test_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -494,6 +650,8 @@ impl RuleEditorView {
 
         let store = self.store.clone();
         let action_label = action.summary();
+        let action_cache = action.clone();
+        let target_cache = target.clone();
         let rule_name = {
             let n = self.name_input.read(cx).value().trim().to_string();
             if n.is_empty() {
@@ -516,6 +674,9 @@ impl RuleEditorView {
             cx.update(|cx| {
                 let err_opt = res.as_ref().err().cloned();
                 store.update(cx, |s, cx| {
+                    if res.is_ok() {
+                        s.apply_cached_action_colors(&action_cache, &target_cache, cx);
+                    }
                     s.record_activity(
                         timestamp,
                         rule_name,
@@ -905,6 +1066,7 @@ impl RuleEditorView {
         let theme = cx.theme().clone();
         let store_snap = self.store.read(cx);
         let profiles = store_snap.profiles.clone();
+        let devices = store_snap.devices.clone();
         let refreshing = store_snap.hardware_refreshing;
 
         let base_hsla = hex_to_hsla(&self.color_hex);
@@ -939,6 +1101,7 @@ impl RuleEditorView {
                     }))
                     .child(Tab::new().label("Turn Off"))
                     .child(Tab::new().label("Set Color"))
+                    .child(Tab::new().label("Zone Colors"))
                     .child(Tab::new().label("Load Profile")),
             )
             .when(self.action_tab == 0, |this| {
@@ -960,7 +1123,7 @@ impl RuleEditorView {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Turns off all LEDs on the targeted OpenRGB devices (-m Off)."),
+                                .child("Turns off LEDs on the targeted OpenRGB devices or RGB zones."),
                         ),
                 )
             })
@@ -1087,6 +1250,329 @@ impl RuleEditorView {
             .when(self.action_tab == 2, |this| {
                 this.child(
                     v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Assign independent colors (or Off) to each RGB header/zone or device:"),
+                                )
+                                .child(
+                                    Button::new("ed-refresh-zones")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Refresh")
+                                        .loading(refreshing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            refresh_hardware_async(
+                                                this.store.clone(),
+                                                Some(window.window_handle()),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when(!self.zone_rows.is_empty(), |this| {
+                            this.child(
+                                v_flex().gap_1p5().children(self.zone_rows.iter().map(|row| {
+                                    let row_id = row.row_id;
+                                    let target_label = match row.zone_id {
+                                        Some(zid) => zone_display_label(row.device_id, zid, &devices),
+                                        None => devices
+                                            .iter()
+                                            .find(|d| d.id == row.device_id)
+                                            .map(|d| format!("#{} {}", d.id, d.name))
+                                            .unwrap_or_else(|| format!("Device #{}", row.device_id)),
+                                    };
+                                    let badge = match row.zone_id {
+                                        Some(zid) => format!("Z{zid}"),
+                                        None => "All".to_string(),
+                                    };
+                                    let picker = row.picker.clone();
+                                    let hex_label = format!("#{}", row.hex);
+                                    let turn_off = row.turn_off;
+
+                                    h_flex()
+                                        .id(("zc-row", row_id))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(theme.radius_tokens().md)
+                                        .bg(theme.secondary.opacity(0.28))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    Tag::secondary().xsmall().child(badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .truncate()
+                                                        .text_color(theme.foreground)
+                                                        .child(target_label),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when(!turn_off, |this| {
+                                                    this.child(
+                                                        ColorPicker::new(&picker)
+                                                            .xsmall()
+                                                            .anchor(Anchor::TopRight)
+                                                            .label(hex_label),
+                                                    )
+                                                })
+                                                .when(turn_off, |this| {
+                                                    this.child(
+                                                        Tag::secondary().xsmall().child("Off"),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(("zc-off-toggle", row_id))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(IconName::Power)
+                                                        .label(if turn_off { "Color" } else { "Off" })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(r) = this
+                                                                    .zone_rows
+                                                                    .iter_mut()
+                                                                    .find(|r| r.row_id == row_id)
+                                                                {
+                                                                    r.turn_off = !r.turn_off;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("zc-remove", row_id))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::X)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.zone_rows.retain(|r| {
+                                                                    r.row_id != row_id
+                                                                });
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                })),
+                            )
+                        })
+                        .when(devices.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(theme.radius_tokens().md)
+                                    .bg(theme.secondary.opacity(0.2))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No OpenRGB devices detected yet. Click Refresh to discover devices and RGB headers."),
+                            )
+                        })
+                        .when(!devices.is_empty(), |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Click a device or RGB header to add:"),
+                                    )
+                                    .children(devices.iter().map(|dev| {
+                                        let dev_id = dev.id;
+                                        let dev_added = self.zone_rows.iter().any(|r| {
+                                            r.device_id == dev_id && r.zone_id.is_none()
+                                        });
+                                        let has_multi_zones = dev.zones.len() > 1;
+                                        let dev_default_hex = dev
+                                            .zones
+                                            .iter()
+                                            .find_map(|z| {
+                                                z.current_hex
+                                                    .as_deref()
+                                                    .filter(|h| !h.eq_ignore_ascii_case("000000"))
+                                            })
+                                            .unwrap_or("6366F1")
+                                            .to_string();
+
+                                        v_flex()
+                                            .gap_1p5()
+                                            .p_2()
+                                            .rounded(theme.radius_tokens().md)
+                                            .bg(theme.secondary.opacity(0.18))
+                                            .border_1()
+                                            .border_color(theme.border.opacity(0.7))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .truncate()
+                                                            .text_color(theme.foreground)
+                                                            .child(format!(
+                                                                "#{} {}",
+                                                                dev.id, dev.name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .when(has_multi_zones, |this| {
+                                                                this.child(
+                                                                    Button::new((
+                                                                        "zc-add-all-z",
+                                                                        dev_id as usize,
+                                                                    ))
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus)
+                                                                    .label("All Zones")
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              _,
+                                                                              window,
+                                                                              cx| {
+                                                                            this.add_all_zones_for_device(
+                                                                                dev_id,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new((
+                                                                    "zc-add-dev",
+                                                                    dev_id as usize,
+                                                                ))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .disabled(dev_added)
+                                                                .label(if dev_added {
+                                                                    "Added"
+                                                                } else if has_multi_zones {
+                                                                    "+ Whole"
+                                                                } else {
+                                                                    "+ Add"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.push_zone_row(
+                                                                            dev_id,
+                                                                            None,
+                                                                            dev_default_hex.clone(),
+                                                                            100,
+                                                                            false,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.error_message = None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(has_multi_zones, |this| {
+                                                this.child(
+                                                    h_flex().flex_wrap().gap_1().children(
+                                                        dev.zones.iter().map(|z| {
+                                                            let zid = z.id;
+                                                            let already =
+                                                                self.zone_rows.iter().any(|r| {
+                                                                    r.device_id == dev_id
+                                                                        && r.zone_id == Some(zid)
+                                                                });
+                                                            let z_hex = z
+                                                                .current_hex
+                                                                .as_deref()
+                                                                .filter(|h| {
+                                                                    !h.eq_ignore_ascii_case(
+                                                                        "000000",
+                                                                    )
+                                                                })
+                                                                .unwrap_or("06B6D4")
+                                                                .to_string();
+                                                            let btn_label = if already {
+                                                                format!("✓ {}", z.name)
+                                                            } else {
+                                                                format!("+ {}", z.name)
+                                                            };
+                                                            Button::new((
+                                                                "zc-add-z",
+                                                                (dev_id as usize) * 100
+                                                                    + zid as usize,
+                                                            ))
+                                                            .outline()
+                                                            .xsmall()
+                                                            .disabled(already)
+                                                            .label(btn_label)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.push_zone_row(
+                                                                        dev_id,
+                                                                        Some(zid),
+                                                                        z_hex.clone(),
+                                                                        100,
+                                                                        false,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.error_message = None;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                        }),
+                                                    ),
+                                                )
+                                            })
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(self.action_tab == 3, |this| {
+                this.child(
+                    v_flex()
                         .gap_2()
                         .child(
                             h_flex()
@@ -1197,7 +1683,7 @@ impl RuleEditorView {
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child("TARGET DEVICES"),
+                            .child("TARGET DEVICES & ZONES"),
                     )
                     .when(self.specific_devices, |this| {
                         this.child(
@@ -1228,7 +1714,7 @@ impl RuleEditorView {
                         cx.notify();
                     }))
                     .child(Tab::new().label("All Devices"))
-                    .child(Tab::new().label("Specific Devices")),
+                    .child(Tab::new().label("Specific Devices & Zones")),
             )
             .when(self.specific_devices, |this| {
                 this.child(
@@ -1248,38 +1734,115 @@ impl RuleEditorView {
                             )
                         })
                         .children(devices.into_iter().map(|dev| {
-                            let checked = self.selected_device_ids.contains(&dev.id);
                             let dev_id = dev.id;
-                            h_flex()
-                                .items_center()
-                                .gap_2()
+                            let whole_checked = self.selected_device_ids.contains(&dev_id);
+                            let has_multi_zones = dev.zones.len() > 1;
+                            let any_zone_checked = !whole_checked
+                                && self
+                                    .selected_zone_targets
+                                    .iter()
+                                    .any(|z| z.device_id == dev_id);
+                            let all_zone_ids: Vec<u32> = dev.zones.iter().map(|z| z.id).collect();
+
+                            v_flex()
+                                .gap_1p5()
                                 .px_3()
                                 .py_2()
                                 .rounded(theme.radius_tokens().md)
-                                .bg(if checked {
-                                    theme.primary.opacity(0.10)
+                                .bg(if whole_checked || any_zone_checked {
+                                    theme.primary.opacity(0.08)
                                 } else {
                                     theme.background
                                 })
                                 .border_1()
-                                .border_color(if checked {
+                                .border_color(if whole_checked || any_zone_checked {
                                     theme.primary
                                 } else {
                                     theme.border
                                 })
                                 .child(
-                                    Checkbox::new(("ed-dev-chk", dev_id as usize))
-                                        .checked(checked)
-                                        .label(format!("#{}  {}", dev.id, dev.name))
-                                        .on_change(cx.listener(move |this, next: &bool, _, cx| {
-                                            if *next {
-                                                this.selected_device_ids.insert(dev_id);
-                                            } else {
-                                                this.selected_device_ids.remove(&dev_id);
-                                            }
-                                            cx.notify();
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            Checkbox::new(("ed-dev-chk", dev_id as usize))
+                                                .checked(whole_checked)
+                                                .label(format!("#{}  {}", dev.id, dev.name))
+                                                .on_change(cx.listener(
+                                                    move |this, next: &bool, _, cx| {
+                                                        if *next {
+                                                            this.selected_device_ids.insert(dev_id);
+                                                            this.selected_zone_targets
+                                                                .retain(|z| z.device_id != dev_id);
+                                                        } else {
+                                                            this.selected_device_ids
+                                                                .remove(&dev_id);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .when(has_multi_zones, |this| {
+                                            this.child(
+                                                Tag::secondary()
+                                                    .xsmall()
+                                                    .child(format!("{} zones", dev.zones.len())),
+                                            )
+                                        }),
                                 )
+                                .when(has_multi_zones, |this| {
+                                    this.child(
+                                        h_flex().pl_6().flex_wrap().gap_1p5().children(
+                                            dev.zones.into_iter().map(|z| {
+                                                let zid = z.id;
+                                                let zt = ZoneTarget {
+                                                    device_id: dev_id,
+                                                    zone_id: zid,
+                                                };
+                                                let z_checked = whole_checked
+                                                    || self.selected_zone_targets.contains(&zt);
+                                                let sibling_zones = all_zone_ids.clone();
+                                                let btn = Button::new((
+                                                    "ed-zone-pill",
+                                                    (dev_id as usize) * 100 + zid as usize,
+                                                ))
+                                                .xsmall()
+                                                .label(format!("Z{zid} · {}", z.name))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.selected_device_ids.contains(&dev_id) {
+                                                        // Transition from whole-device to all zones except this one.
+                                                        this.selected_device_ids.remove(&dev_id);
+                                                        for other in &sibling_zones {
+                                                            if *other != zid {
+                                                                this.selected_zone_targets.insert(
+                                                                    ZoneTarget {
+                                                                        device_id: dev_id,
+                                                                        zone_id: *other,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    } else if this
+                                                        .selected_zone_targets
+                                                        .contains(&zt)
+                                                    {
+                                                        this.selected_zone_targets.remove(&zt);
+                                                    } else {
+                                                        this.selected_zone_targets
+                                                            .insert(zt.clone());
+                                                    }
+                                                    cx.notify();
+                                                }));
+                                                if z_checked {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.outline()
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
                         })),
                 )
             })
@@ -1289,6 +1852,7 @@ impl RuleEditorView {
 impl Render for RuleEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let show_target_section = self.action_tab == 0 || self.action_tab == 1;
         v_flex()
             .id("rule-editor-scroll")
             .size_full()
@@ -1341,6 +1905,8 @@ impl Render for RuleEditorView {
             )
             .child(self.render_triggers_section(cx))
             .child(self.render_action_section(cx))
-            .child(self.render_devices_section(cx))
+            .when(show_target_section, |this| {
+                this.child(self.render_devices_section(cx))
+            })
     }
 }

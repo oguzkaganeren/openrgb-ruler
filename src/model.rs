@@ -1,12 +1,23 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ZoneTarget {
+    pub device_id: u32,
+    pub zone_id: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum DeviceTarget {
     /// Apply action to all connected devices.
     All,
-    /// Apply action only to the listed device indices.
-    Specific { ids: Vec<u32> },
+    /// Apply action only to the listed device indices and/or specific device zones.
+    Specific {
+        #[serde(default)]
+        ids: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        zones: Vec<ZoneTarget>,
+    },
 }
 
 impl Default for DeviceTarget {
@@ -19,21 +30,79 @@ impl DeviceTarget {
     pub fn summary(&self, known_devices: &[RgbDevice]) -> String {
         match self {
             DeviceTarget::All => "All Devices".to_string(),
-            DeviceTarget::Specific { ids } => {
-                if ids.is_empty() {
+            DeviceTarget::Specific { ids, zones } => {
+                if ids.is_empty() && zones.is_empty() {
                     "No devices selected".to_string()
-                } else if ids.len() == 1 {
-                    let id = ids[0];
-                    known_devices
-                        .iter()
-                        .find(|d| d.id == id)
-                        .map(|d| format!("#{} {}", d.id, d.name))
-                        .unwrap_or_else(|| format!("Device #{id}"))
+                } else if zones.is_empty() {
+                    if ids.len() == 1 {
+                        let id = ids[0];
+                        known_devices
+                            .iter()
+                            .find(|d| d.id == id)
+                            .map(|d| format!("#{} {}", d.id, d.name))
+                            .unwrap_or_else(|| format!("Device #{id}"))
+                    } else {
+                        format!("{} specific devices", ids.len())
+                    }
+                } else if ids.is_empty() {
+                    if zones.len() == 1 {
+                        let z = &zones[0];
+                        zone_display_label(z.device_id, z.zone_id, known_devices)
+                    } else {
+                        let first_dev = zones[0].device_id;
+                        if zones.iter().all(|z| z.device_id == first_dev) {
+                            let dev_label = known_devices
+                                .iter()
+                                .find(|d| d.id == first_dev)
+                                .map(|d| format!("#{} {}", d.id, d.name))
+                                .unwrap_or_else(|| format!("Device #{first_dev}"));
+                            format!("{dev_label} · {} zones", zones.len())
+                        } else {
+                            format!("{} specific zones", zones.len())
+                        }
+                    }
                 } else {
-                    format!("{} specific devices", ids.len())
+                    format!(
+                        "{} device{}, {} zone{}",
+                        ids.len(),
+                        if ids.len() == 1 { "" } else { "s" },
+                        zones.len(),
+                        if zones.len() == 1 { "" } else { "s" }
+                    )
                 }
             }
         }
+    }
+}
+
+pub fn zone_display_label(device_id: u32, zone_id: u32, known_devices: &[RgbDevice]) -> String {
+    if let Some(dev) = known_devices.iter().find(|d| d.id == device_id) {
+        if let Some(zone) = dev.zones.iter().find(|z| z.id == zone_id) {
+            return format!("#{device_id} · {}", zone.name);
+        }
+        return format!("#{device_id} {} · Zone #{zone_id}", dev.name);
+    }
+    format!("Device #{device_id} · Zone #{zone_id}")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RgbZone {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub leds_count: u32,
+    #[serde(default)]
+    pub leds_min: u32,
+    #[serde(default)]
+    pub leds_max: u32,
+    /// Representative current hex color (6 uppercase hex chars without `#`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_hex: Option<String>,
+}
+
+impl RgbZone {
+    pub fn is_resizable(&self) -> bool {
+        self.leds_max > self.leds_min
     }
 }
 
@@ -41,6 +110,14 @@ impl DeviceTarget {
 pub struct RgbDevice {
     pub id: u32,
     pub name: String,
+    #[serde(default)]
+    pub zones: Vec<RgbZone>,
+}
+
+impl RgbDevice {
+    pub fn total_leds(&self) -> u32 {
+        self.zones.iter().map(|z| z.leds_count).sum()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -143,11 +220,46 @@ impl Trigger {
     }
 }
 
+fn default_brightness() -> u8 {
+    100
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ZoneColorAssignment {
+    pub device_id: u32,
+    /// `None` targets the whole device; `Some(zone_id)` targets a specific RGB zone/header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<u32>,
+    /// 6-char hex RGB color (e.g. `"06B6D4"`). Ignored when `turn_off` is `true`.
+    #[serde(default)]
+    pub hex: String,
+    /// Brightness scaling percentage `1..=100`.
+    #[serde(default = "default_brightness")]
+    pub percent: u8,
+    /// When `true`, turns off LEDs on this device or zone instead of setting a color.
+    #[serde(default)]
+    pub turn_off: bool,
+}
+
+impl ZoneColorAssignment {
+    pub fn target_label(&self, known_devices: &[RgbDevice]) -> String {
+        match self.zone_id {
+            Some(zone_id) => zone_display_label(self.device_id, zone_id, known_devices),
+            None => known_devices
+                .iter()
+                .find(|d| d.id == self.device_id)
+                .map(|d| format!("#{} {}", d.id, d.name))
+                .unwrap_or_else(|| format!("Device #{}", self.device_id)),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum RgbAction {
     TurnOff,
     SetColor { hex: String, percent: u8 },
+    SetZoneColors { assignments: Vec<ZoneColorAssignment> },
     LoadProfile { name: String },
 }
 
@@ -156,9 +268,60 @@ impl RgbAction {
         match self {
             RgbAction::TurnOff => "Turn Off LEDs".to_string(),
             RgbAction::SetColor { hex, percent } => {
-                format!("#{} · {}%", normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase()), percent)
+                format!(
+                    "#{} · {}%",
+                    normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase()),
+                    percent
+                )
+            }
+            RgbAction::SetZoneColors { assignments } => {
+                let n = assignments.len();
+                if n == 1 {
+                    let a = &assignments[0];
+                    if a.turn_off {
+                        "1 zone · Off".to_string()
+                    } else {
+                        format!(
+                            "1 zone · #{} ({}%)",
+                            normalize_hex(&a.hex).unwrap_or_else(|| a.hex.to_uppercase()),
+                            a.percent
+                        )
+                    }
+                } else {
+                    format!("Custom · {n} zones")
+                }
             }
             RgbAction::LoadProfile { name } => format!("Profile: {name}"),
+        }
+    }
+
+    pub fn target_summary_override(&self, known_devices: &[RgbDevice]) -> Option<String> {
+        let RgbAction::SetZoneColors { assignments } = self else {
+            return None;
+        };
+        if assignments.is_empty() {
+            return Some("No zones assigned".to_string());
+        }
+        if assignments.len() == 1 {
+            return Some(assignments[0].target_label(known_devices));
+        }
+        let first_dev = assignments[0].device_id;
+        if assignments.iter().all(|a| a.device_id == first_dev) {
+            let dev_label = known_devices
+                .iter()
+                .find(|d| d.id == first_dev)
+                .map(|d| format!("#{} {}", d.id, d.name))
+                .unwrap_or_else(|| format!("Device #{first_dev}"));
+            Some(format!("{dev_label} ({} targets)", assignments.len()))
+        } else {
+            let mut dev_ids: Vec<u32> = assignments.iter().map(|a| a.device_id).collect();
+            dev_ids.sort_unstable();
+            dev_ids.dedup();
+            Some(format!(
+                "{} devices · {} targets",
+                dev_ids.len(),
+                assignments.len()
+            ))
         }
     }
 }
@@ -250,5 +413,87 @@ mod tests {
         let rule: Rule = serde_json::from_str(json).expect("parse legacy rule");
         assert_eq!(rule.triggers, vec![Trigger::SystemLock]);
         assert_eq!(rule.device_target, DeviceTarget::All);
+    }
+
+    #[test]
+    fn legacy_specific_devices_without_zones_deserializes_cleanly() {
+        let json = r#"{
+            "id": "r2",
+            "name": "Legacy Specific",
+            "enabled": true,
+            "triggers": [{ "type": "SystemUnlock" }],
+            "action": { "type": "SetColor", "hex": "06B6D4", "percent": 100 },
+            "device_target": { "type": "Specific", "ids": [0, 3] }
+        }"#;
+        let rule: Rule = serde_json::from_str(json).expect("parse legacy specific rule");
+        assert_eq!(
+            rule.device_target,
+            DeviceTarget::Specific {
+                ids: vec![0, 3],
+                zones: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn zone_target_and_zone_colors_roundtrip_and_summary() {
+        let devices = vec![RgbDevice {
+            id: 3,
+            name: "MSI PRO Z790-A MAX WIFI".into(),
+            zones: vec![
+                RgbZone {
+                    id: 0,
+                    name: "JRGB1".into(),
+                    leds_count: 1,
+                    leds_min: 1,
+                    leds_max: 1,
+                    current_hex: Some("EF4444".into()),
+                },
+                RgbZone {
+                    id: 1,
+                    name: "JARGB_V2_1".into(),
+                    leds_count: 12,
+                    leds_min: 0,
+                    leds_max: 240,
+                    current_hex: Some("06B6D4".into()),
+                },
+            ],
+        }];
+
+        let target = DeviceTarget::Specific {
+            ids: vec![],
+            zones: vec![ZoneTarget {
+                device_id: 3,
+                zone_id: 1,
+            }],
+        };
+        assert_eq!(target.summary(&devices), "#3 · JARGB_V2_1");
+
+        let action = RgbAction::SetZoneColors {
+            assignments: vec![
+                ZoneColorAssignment {
+                    device_id: 3,
+                    zone_id: Some(0),
+                    hex: "EF4444".into(),
+                    percent: 100,
+                    turn_off: false,
+                },
+                ZoneColorAssignment {
+                    device_id: 3,
+                    zone_id: Some(1),
+                    hex: "06B6D4".into(),
+                    percent: 80,
+                    turn_off: false,
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&action).expect("serialize");
+        let decoded: RgbAction = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, action);
+        assert_eq!(action.summary(), "Custom · 2 zones");
+        assert_eq!(
+            action.target_summary_override(&devices).as_deref(),
+            Some("#3 MSI PRO Z790-A MAX WIFI (2 targets)")
+        );
     }
 }

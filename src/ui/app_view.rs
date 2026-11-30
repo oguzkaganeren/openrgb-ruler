@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
 use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode,
         TitleBar, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -24,11 +28,11 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::autostart;
-use crate::model::{DeviceTarget, RgbAction, RgbDevice, Rule, Trigger};
+use crate::model::{DeviceTarget, RgbAction, RgbDevice, Rule, Trigger, ZoneTarget};
 use crate::ui::rule_editor::RuleEditorView;
 use crate::ui::state::{
-    AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, push_toast,
-    refresh_hardware_async,
+    AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast,
+    refresh_hardware_async, resize_zone_async,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,13 @@ pub struct AppView {
     search_input: Entity<InputState>,
     search_query: String,
     autostart_enabled: bool,
+    expanded_devices: HashMap<u32, bool>,
+    device_pickers: HashMap<u32, Entity<ColorPickerState>>,
+    zone_pickers: HashMap<(u32, u32), Entity<ColorPickerState>>,
+    pending_picker_tasks: HashMap<(u32, Option<u32>), Task<()>>,
+    editing_zone_size: Option<(u32, u32)>,
+    zone_size_input: Entity<InputState>,
+    synced_hw_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +89,7 @@ impl AppView {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search rules by name, trigger, or action...")
         });
+        let zone_size_input = cx.new(|cx| InputState::new(window, cx).placeholder("16"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
@@ -98,8 +110,325 @@ impl AppView {
             search_input,
             search_query: String::new(),
             autostart_enabled: autostart::get_autostart(),
+            expanded_devices: HashMap::new(),
+            device_pickers: HashMap::new(),
+            zone_pickers: HashMap::new(),
+            pending_picker_tasks: HashMap::new(),
+            editing_zone_size: None,
+            zone_size_input,
+            synced_hw_gen: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_zone_size_editor(
+        &mut self,
+        dev_id: u32,
+        zone_id: u32,
+        current: u32,
+        min: u32,
+        max: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = if current > 0 {
+            current
+        } else {
+            16u32.clamp(min.max(1).min(max), max)
+        };
+        self.editing_zone_size = Some((dev_id, zone_id));
+        self.zone_size_input.update(cx, |input, cx| {
+            input.set_value(suggested.to_string(), window, cx);
+        });
+        let focus = self.zone_size_input.focus_handle(cx);
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn set_zone_size_input_value(
+        &mut self,
+        value: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.zone_size_input.update(cx, |input, cx| {
+            input.set_value(value.to_string(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn adjust_zone_size_input(
+        &mut self,
+        delta: i32,
+        min: u32,
+        max: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur: i64 = self
+            .zone_size_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(min as i64);
+        let next = (cur + delta as i64).clamp(min as i64, max as i64) as u32;
+        self.set_zone_size_input_value(next, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_zone_size_edit(
+        &mut self,
+        dev_id: u32,
+        zone_id: u32,
+        min: u32,
+        max: u32,
+        zone_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.zone_size_input.read(cx).value().trim().to_string();
+        let Ok(new_size) = raw.parse::<u32>() else {
+            push_toast(
+                window,
+                format!("Enter a valid LED count between {min} and {max}."),
+                true,
+                cx,
+            );
+            return;
+        };
+        if new_size < min || new_size > max {
+            push_toast(
+                window,
+                format!("LED count must be between {min} and {max}."),
+                true,
+                cx,
+            );
+            return;
+        }
+        self.editing_zone_size = None;
+        cx.notify();
+        resize_zone_async(
+            self.store.clone(),
+            Some(window.window_handle()),
+            dev_id,
+            zone_id,
+            zone_label,
+            new_size,
+            cx,
+        );
+    }
+
+    fn sync_device_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (devices, hw_gen) = {
+            let s = self.store.read(cx);
+            (s.devices.clone(), s.hardware_generation)
+        };
+        let hw_refreshed = hw_gen != self.synced_hw_gen;
+        self.synced_hw_gen = hw_gen;
+
+        for dev in &devices {
+            let dev_id = dev.id;
+            if dev.zones.len() > 1 {
+                self.expanded_devices.entry(dev_id).or_insert(true);
+            }
+
+            let dev_hex_opt = dev
+                .zones
+                .iter()
+                .find_map(|z| {
+                    z.current_hex
+                        .as_deref()
+                        .filter(|h| !h.eq_ignore_ascii_case("000000"))
+                })
+                .or_else(|| dev.zones.first().and_then(|z| z.current_hex.as_deref()));
+
+            if let Some(existing_picker) = self.device_pickers.get(&dev_id) {
+                if hw_refreshed {
+                    if let Some(hex) = dev_hex_opt {
+                        let hsla = hex_to_hsla(hex);
+                        existing_picker.update(cx, |state, cx| state.set_value(hsla, window, cx));
+                    }
+                }
+            } else {
+                let initial_hsla = hex_to_hsla(dev_hex_opt.unwrap_or("6366F1"));
+                let picker =
+                    cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_hsla));
+                let sub = cx.subscribe_in(
+                    &picker,
+                    window,
+                    move |this, _, event: &ColorPickerEvent, window, cx| {
+                        let ColorPickerEvent::Change(Some(hsla)) = event else {
+                            return;
+                        };
+                        let hex = hsla_to_hex(*hsla);
+                        this.sync_zone_pickers_for_device(dev_id, *hsla, window, cx);
+                        this.schedule_picker_apply(dev_id, None, hex, window, cx);
+                    },
+                );
+                self._subscriptions.push(sub);
+                self.device_pickers.insert(dev_id, picker);
+            }
+
+            for zone in &dev.zones {
+                let key = (dev_id, zone.id);
+                if let Some(existing_picker) = self.zone_pickers.get(&key) {
+                    if hw_refreshed {
+                        if let Some(hex) = zone.current_hex.as_deref() {
+                            let hsla = hex_to_hsla(hex);
+                            existing_picker
+                                .update(cx, |state, cx| state.set_value(hsla, window, cx));
+                        }
+                    }
+                } else {
+                    let initial_hex = zone.current_hex.as_deref().unwrap_or("6366F1");
+                    let initial_hsla = hex_to_hsla(initial_hex);
+                    let picker =
+                        cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_hsla));
+                    let zone_id = zone.id;
+                    let sub = cx.subscribe_in(
+                        &picker,
+                        window,
+                        move |this, _, event: &ColorPickerEvent, window, cx| {
+                            let ColorPickerEvent::Change(Some(hsla)) = event else {
+                                return;
+                            };
+                            let hex = hsla_to_hex(*hsla);
+                            this.schedule_picker_apply(dev_id, Some(zone_id), hex, window, cx);
+                        },
+                    );
+                    self._subscriptions.push(sub);
+                    self.zone_pickers.insert(key, picker);
+                }
+            }
+        }
+    }
+
+    fn sync_zone_pickers_for_device(
+        &self,
+        dev_id: u32,
+        hsla: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (&(d, _), picker) in &self.zone_pickers {
+            if d == dev_id {
+                picker.update(cx, |state, cx| state.set_value(hsla, window, cx));
+            }
+        }
+    }
+
+    fn sync_device_and_zone_pickers(
+        &self,
+        dev_id: u32,
+        zone_id: Option<u32>,
+        hex: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hsla = hex_to_hsla(hex);
+        match zone_id {
+            Some(zid) => {
+                if let Some(picker) = self.zone_pickers.get(&(dev_id, zid)) {
+                    picker.update(cx, |state, cx| state.set_value(hsla, window, cx));
+                }
+            }
+            None => {
+                if let Some(picker) = self.device_pickers.get(&dev_id) {
+                    picker.update(cx, |state, cx| state.set_value(hsla, window, cx));
+                }
+                self.sync_zone_pickers_for_device(dev_id, hsla, window, cx);
+            }
+        }
+    }
+
+    fn schedule_picker_apply(
+        &mut self,
+        dev_id: u32,
+        zone_id: Option<u32>,
+        hex: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // If the user picked a color for a resizable 0-LED zone, open its inline size editor directly.
+        if let Some(zid) = zone_id {
+            let zero_resizable = self
+                .store
+                .read(cx)
+                .devices
+                .iter()
+                .find(|d| d.id == dev_id)
+                .and_then(|d| d.zones.iter().find(|z| z.id == zid))
+                .filter(|z| z.leds_count == 0 && z.is_resizable())
+                .map(|z| (z.name.clone(), z.leds_min, z.leds_max));
+            if let Some((zname, zmin, zmax)) = zero_resizable {
+                self.open_zone_size_editor(dev_id, zid, 0, zmin, zmax, window, cx);
+                push_toast(
+                    window,
+                    format!("Set LED count for \"{zname}\" first, then pick its color."),
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let store = self.store.clone();
+        let win_handle = window.window_handle();
+        let (label, target) = {
+            let devices = &self.store.read(cx).devices;
+            let dev_name = devices
+                .iter()
+                .find(|d| d.id == dev_id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| format!("Device #{dev_id}"));
+            match zone_id {
+                Some(zid) => {
+                    let z_name = devices
+                        .iter()
+                        .find(|d| d.id == dev_id)
+                        .and_then(|d| d.zones.iter().find(|z| z.id == zid))
+                        .map(|z| z.name.clone())
+                        .unwrap_or_else(|| format!("Zone #{zid}"));
+                    (
+                        format!("{dev_name} · {z_name}"),
+                        DeviceTarget::Specific {
+                            ids: vec![],
+                            zones: vec![ZoneTarget {
+                                device_id: dev_id,
+                                zone_id: zid,
+                            }],
+                        },
+                    )
+                }
+                None => (
+                    format!("Device: {dev_name}"),
+                    DeviceTarget::Specific {
+                        ids: vec![dev_id],
+                        zones: vec![],
+                    },
+                ),
+            }
+        };
+
+        let task = cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = cx.update(|cx| {
+                execute_action_async(
+                    store,
+                    Some(win_handle),
+                    label,
+                    "Custom Color".to_string(),
+                    RgbAction::SetColor { hex, percent: 100 },
+                    target,
+                    cx,
+                );
+            });
+        });
+        self.pending_picker_tasks.insert((dev_id, zone_id), task);
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -399,12 +728,16 @@ impl AppView {
                     .map(Trigger::label)
                     .collect::<Vec<_>>()
                     .join(" ");
+                let target_str = r
+                    .action
+                    .target_summary_override(&known_devices)
+                    .unwrap_or_else(|| r.device_target.summary(&known_devices));
                 let hay = format!(
                     "{} {} {} {}",
                     r.name,
                     trig_str,
                     r.action.summary(),
-                    r.device_target.summary(&known_devices)
+                    target_str
                 )
                 .to_lowercase();
                 hay.contains(&query)
@@ -615,13 +948,21 @@ impl AppView {
         let all_triggers_str = trigger_labels.join(" · ");
 
         let action_summary = rule.action.summary();
-        let device_summary = rule.device_target.summary(known_devices);
+        let device_summary = rule
+            .action
+            .target_summary_override(known_devices)
+            .unwrap_or_else(|| rule.device_target.summary(known_devices));
 
         let accent_color = if !enabled {
             theme.border
         } else {
             match &rule.action {
                 RgbAction::SetColor { hex, .. } => hex_to_hsla(hex),
+                RgbAction::SetZoneColors { assignments } => assignments
+                    .iter()
+                    .find(|a| !a.turn_off)
+                    .map(|a| hex_to_hsla(&a.hex))
+                    .unwrap_or(theme.primary),
                 RgbAction::LoadProfile { .. } => theme.primary,
                 RgbAction::TurnOff => theme.muted_foreground,
             }
@@ -768,6 +1109,37 @@ impl AppView {
                                                     .bg(dot)
                                                     .border_1()
                                                     .border_color(theme.border),
+                                            )
+                                            .child(action_summary),
+                                    )
+                                }
+                                RgbAction::SetZoneColors { assignments } => {
+                                    let dots: Vec<Hsla> = assignments
+                                        .iter()
+                                        .take(4)
+                                        .map(|a| {
+                                            if a.turn_off {
+                                                theme.muted_foreground.opacity(0.45)
+                                            } else {
+                                                hex_scaled_to_hsla(&a.hex, a.percent)
+                                            }
+                                        })
+                                        .collect();
+                                    Tag::secondary().small().child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                h_flex().gap_0p5().items_center().children(
+                                                    dots.into_iter().map(|dot| {
+                                                        div()
+                                                            .size(px(9.))
+                                                            .rounded_full()
+                                                            .bg(dot)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                    }),
+                                                ),
                                             )
                                             .child(action_summary),
                                     )
@@ -927,7 +1299,7 @@ impl AppView {
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("Inspect connected OpenRGB hardware, test individual devices, or apply saved profiles directly."),
+                                    .child("Inspect connected OpenRGB hardware, assign custom colors per device or RGB zone, or apply saved profiles directly."),
                             ),
                     )
                     .child(
@@ -1014,121 +1386,675 @@ impl AppView {
                                 let dev_id = dev.id;
                                 let dev_name = dev.name.clone();
                                 let name_off = dev_name.clone();
+                                let zone_count = dev.zones.len();
+                                let has_multi_zones = zone_count > 1;
+                                let has_resizable_zero = dev
+                                    .zones
+                                    .iter()
+                                    .any(|z| z.is_resizable() && z.leds_count == 0);
+                                let show_zones_section = has_multi_zones || has_resizable_zero;
+                                let expanded = self
+                                    .expanded_devices
+                                    .get(&dev_id)
+                                    .copied()
+                                    .unwrap_or(show_zones_section);
+                                let total_leds = dev.total_leds();
+                                let subtitle = if has_multi_zones && total_leds > 0 {
+                                    format!(
+                                        "OpenRGB device index {dev_id} · {zone_count} zones · {total_leds} LEDs"
+                                    )
+                                } else if has_multi_zones {
+                                    format!("OpenRGB device index {dev_id} · {zone_count} zones")
+                                } else if total_leds > 0 {
+                                    format!("OpenRGB device index {dev_id} · {total_leds} LEDs")
+                                } else {
+                                    format!("OpenRGB device index {dev_id}")
+                                };
+                                let dev_picker = self.device_pickers.get(&dev_id).cloned();
 
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .p_3()
+                                v_flex()
                                     .rounded(theme.radius_tokens().lg)
                                     .bg(theme.secondary.opacity(0.28))
                                     .border_1()
                                     .border_color(theme.border)
                                     .child(
                                         h_flex()
-                                            .gap_3()
                                             .items_center()
-                                            .min_w_0()
-                                            .flex_1()
+                                            .justify_between()
+                                            .gap_3()
+                                            .p_3()
                                             .child(
-                                                div()
-                                                    .flex()
+                                                h_flex()
+                                                    .gap_3()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .size(px(34.))
-                                                    .rounded(theme.radius_tokens().md)
-                                                    .bg(theme.primary.opacity(0.15))
-                                                    .text_xs()
-                                                    .font_bold()
-                                                    .text_color(theme.primary)
-                                                    .child(format!("#{dev_id}")),
-                                            )
-                                            .child(
-                                                v_flex()
                                                     .min_w_0()
+                                                    .flex_1()
                                                     .child(
                                                         div()
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .truncate()
-                                                            .text_color(theme.foreground)
-                                                            .child(dev_name.clone()),
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(34.))
+                                                            .rounded(theme.radius_tokens().md)
+                                                            .bg(theme.primary.opacity(0.15))
+                                                            .text_xs()
+                                                            .font_bold()
+                                                            .text_color(theme.primary)
+                                                            .child(format!("#{dev_id}")),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(format!(
-                                                                "OpenRGB device index {dev_id}"
+                                                        v_flex()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_semibold()
+                                                                    .truncate()
+                                                                    .text_color(theme.foreground)
+                                                                    .child(dev_name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(subtitle),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .when(has_multi_zones, |this| {
+                                                        this.child(
+                                                            Button::new((
+                                                                "dev-toggle-zones",
+                                                                dev_id as usize,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(if expanded {
+                                                                IconName::ChevronUp
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            })
+                                                            .label(format!("{zone_count} Zones"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let cur = this
+                                                                        .expanded_devices
+                                                                        .get(&dev_id)
+                                                                        .copied()
+                                                                        .unwrap_or(true);
+                                                                    this.expanded_devices
+                                                                        .insert(dev_id, !cur);
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .children(
+                                                        [
+                                                            (0usize, "EF4444"),
+                                                            (1usize, "06B6D4"),
+                                                            (2usize, "8B5CF6"),
+                                                            (3usize, "FFFFFF"),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(dot_i, hex)| {
+                                                            let n = dev_name.clone();
+                                                            div()
+                                                                .id((
+                                                                    "dev-dot",
+                                                                    (dev_id as usize) * 10 + dot_i,
+                                                                ))
+                                                                .cursor_pointer()
+                                                                .size(px(22.))
+                                                                .rounded_full()
+                                                                .bg(hex_to_hsla(hex))
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.sync_device_and_zone_pickers(
+                                                                            dev_id, None, hex,
+                                                                            window, cx,
+                                                                        );
+                                                                        execute_action_async(
+                                                                            this.store.clone(),
+                                                                            Some(window.window_handle()),
+                                                                            format!("Device: {n}"),
+                                                                            "Direct Color Test"
+                                                                                .to_string(),
+                                                                            RgbAction::SetColor {
+                                                                                hex: hex
+                                                                                    .to_string(),
+                                                                                percent: 100,
+                                                                            },
+                                                                            DeviceTarget::Specific {
+                                                                                ids: vec![dev_id],
+                                                                                zones: vec![],
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        }),
+                                                    )
+                                                    .when_some(dev_picker, |this, picker| {
+                                                        this.child(
+                                                            ColorPicker::new(&picker)
+                                                                .xsmall()
+                                                                .anchor(Anchor::TopRight),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new(("dev-off", dev_id as usize))
+                                                            .outline()
+                                                            .small()
+                                                            .icon(IconName::Power)
+                                                            .label("Off")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.sync_device_and_zone_pickers(
+                                                                        dev_id, None, "000000",
+                                                                        window, cx,
+                                                                    );
+                                                                    execute_action_async(
+                                                                        this.store.clone(),
+                                                                        Some(window.window_handle()),
+                                                                        format!(
+                                                                            "Device: {name_off}"
+                                                                        ),
+                                                                        "Direct Control"
+                                                                            .to_string(),
+                                                                        RgbAction::TurnOff,
+                                                                        DeviceTarget::Specific {
+                                                                            ids: vec![dev_id],
+                                                                            zones: vec![],
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                },
                                                             )),
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .children(
-                                                [
-                                                    (0usize, "EF4444"),
-                                                    (1usize, "06B6D4"),
-                                                    (2usize, "8B5CF6"),
-                                                    (3usize, "FFFFFF"),
-                                                ]
-                                                .into_iter()
-                                                .map(|(dot_i, hex)| {
-                                                    let n = dev_name.clone();
-                                                    div()
-                                                        .id(("dev-dot", (dev_id as usize) * 10 + dot_i))
-                                                        .cursor_pointer()
-                                                        .size(px(22.))
-                                                        .rounded_full()
-                                                        .bg(hex_to_hsla(hex))
+                                    .when(show_zones_section && expanded, |this| {
+                                        this.child(Separator::horizontal()).child(
+                                            v_flex()
+                                                .px_3()
+                                                .py_2p5()
+                                                .gap_1p5()
+                                                .bg(theme.background.opacity(0.45))
+                                                .rounded_b(theme.radius_tokens().lg)
+                                                .children(dev.zones.into_iter().map(|zone| {
+                                                    let zone_id = zone.id;
+                                                    let zone_name = zone.name.clone();
+                                                    let dev_label_dot = dev_name.clone();
+                                                    let dev_label_off = dev_name.clone();
+                                                    let dev_label_resize = dev_name.clone();
+                                                    let z_name_off = zone_name.clone();
+                                                    let z_name_resize = zone_name.clone();
+                                                    let is_resizable = zone.is_resizable();
+                                                    let leds_count = zone.leds_count;
+                                                    let leds_min = zone.leds_min;
+                                                    let leds_max = zone.leds_max;
+                                                    let zero_resizable =
+                                                        leds_count == 0 && is_resizable;
+                                                    let is_editing_size = self.editing_zone_size
+                                                        == Some((dev_id, zone_id));
+                                                    let zone_picker = self
+                                                        .zone_pickers
+                                                        .get(&(dev_id, zone_id))
+                                                        .cloned();
+                                                    let key_base = (dev_id as usize) * 1000
+                                                        + (zone_id as usize) * 10;
+
+                                                    let size_presets: Vec<u32> = [8, 12, 16, 24, 30, 60]
+                                                        .into_iter()
+                                                        .filter(|&p| p >= leds_min && p <= leds_max)
+                                                        .collect();
+
+                                                    v_flex()
+                                                        .gap_2()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(theme.radius_tokens().md)
+                                                        .bg(theme.secondary.opacity(0.22))
                                                         .border_1()
-                                                        .border_color(theme.border)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                execute_action_async(
-                                                                    this.store.clone(),
-                                                                    Some(window.window_handle()),
-                                                                    format!("Device: {n}"),
-                                                                    "Direct Color Test".to_string(),
-                                                                    RgbAction::SetColor {
-                                                                        hex: hex.to_string(),
-                                                                        percent: 100,
-                                                                    },
-                                                                    DeviceTarget::Specific {
-                                                                        ids: vec![dev_id],
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                }),
-                                            )
-                                            .child(
-                                                Button::new(("dev-off", dev_id as usize))
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::Power)
-                                                    .label("Off")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            execute_action_async(
-                                                                this.store.clone(),
-                                                                Some(window.window_handle()),
-                                                                format!("Device: {name_off}"),
-                                                                "Direct Control".to_string(),
-                                                                RgbAction::TurnOff,
-                                                                DeviceTarget::Specific {
-                                                                    ids: vec![dev_id],
-                                                                },
-                                                                cx,
+                                                        .border_color(if is_editing_size {
+                                                            theme.primary.opacity(0.8)
+                                                        } else {
+                                                            theme.border.opacity(0.7)
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_3()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_2()
+                                                                        .items_center()
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded(
+                                                                                    theme
+                                                                                        .radius_tokens()
+                                                                                        .sm,
+                                                                                )
+                                                                                .bg(theme.secondary)
+                                                                                .text_xs()
+                                                                                .font_semibold()
+                                                                                .text_color(
+                                                                                    theme
+                                                                                        .muted_foreground,
+                                                                                )
+                                                                                .child(format!(
+                                                                                    "Z{zone_id}"
+                                                                                )),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_medium()
+                                                                                .truncate()
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    zone_name
+                                                                                        .clone(),
+                                                                                ),
+                                                                        )
+                                                                        .child(if zero_resizable {
+                                                                            Button::new((
+                                                                                "zone-set-size",
+                                                                                key_base,
+                                                                            ))
+                                                                            .primary()
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .icon(IconName::Pencil)
+                                                                            .label("0 LEDs · Set Size")
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    if this.editing_zone_size
+                                                                                        == Some((dev_id, zone_id))
+                                                                                    {
+                                                                                        this.editing_zone_size = None;
+                                                                                        cx.notify();
+                                                                                    } else {
+                                                                                        this.open_zone_size_editor(
+                                                                                            dev_id,
+                                                                                            zone_id,
+                                                                                            leds_count,
+                                                                                            leds_min,
+                                                                                            leds_max,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                },
+                                                                            ))
+                                                                            .into_any_element()
+                                                                        } else if is_resizable {
+                                                                            Button::new((
+                                                                                "zone-edit-size",
+                                                                                key_base,
+                                                                            ))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .icon(IconName::Pencil)
+                                                                            .label(format!(
+                                                                                "{leds_count} LED{}",
+                                                                                if leds_count == 1 {
+                                                                                    ""
+                                                                                } else {
+                                                                                    "s"
+                                                                                }
+                                                                            ))
+                                                                            .tooltip("Resize zone LED count")
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    if this.editing_zone_size
+                                                                                        == Some((dev_id, zone_id))
+                                                                                    {
+                                                                                        this.editing_zone_size = None;
+                                                                                        cx.notify();
+                                                                                    } else {
+                                                                                        this.open_zone_size_editor(
+                                                                                            dev_id,
+                                                                                            zone_id,
+                                                                                            leds_count,
+                                                                                            leds_min,
+                                                                                            leds_max,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                },
+                                                                            ))
+                                                                            .into_any_element()
+                                                                        } else if leds_count > 0 {
+                                                                            Tag::secondary()
+                                                                                .xsmall()
+                                                                                .child(format!(
+                                                                                    "{leds_count} LED{}",
+                                                                                    if leds_count == 1
+                                                                                    {
+                                                                                        ""
+                                                                                    } else {
+                                                                                        "s"
+                                                                                    }
+                                                                                ))
+                                                                                .into_any_element()
+                                                                        } else {
+                                                                            Tag::secondary()
+                                                                                .xsmall()
+                                                                                .child("Zone")
+                                                                                .into_any_element()
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .children(
+                                                                            [
+                                                                                (0usize, "EF4444"),
+                                                                                (1usize, "06B6D4"),
+                                                                                (2usize, "8B5CF6"),
+                                                                                (3usize, "FFFFFF"),
+                                                                            ]
+                                                                            .into_iter()
+                                                                            .map(|(dot_i, hex)| {
+                                                                                let dn =
+                                                                                    dev_label_dot
+                                                                                        .clone();
+                                                                                let zn = zone_name
+                                                                                    .clone();
+                                                                                div()
+                                                                                    .id((
+                                                                                        "zone-dot",
+                                                                                        key_base
+                                                                                            + dot_i,
+                                                                                    ))
+                                                                                    .cursor_pointer()
+                                                                                    .size(px(18.))
+                                                                                    .rounded_full()
+                                                                                    .bg(hex_to_hsla(
+                                                                                        hex,
+                                                                                    ))
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        theme.border,
+                                                                                    )
+                                                                                    .on_click(cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              window,
+                                                                                              cx| {
+                                                                                            if zero_resizable {
+                                                                                                this.open_zone_size_editor(
+                                                                                                    dev_id,
+                                                                                                    zone_id,
+                                                                                                    0,
+                                                                                                    leds_min,
+                                                                                                    leds_max,
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                );
+                                                                                                push_toast(
+                                                                                                    window,
+                                                                                                    format!("Set LED count for \"{zn}\" first, then choose a color."),
+                                                                                                    false,
+                                                                                                    cx,
+                                                                                                );
+                                                                                                return;
+                                                                                            }
+                                                                                            this.sync_device_and_zone_pickers(
+                                                                                                dev_id,
+                                                                                                Some(zone_id),
+                                                                                                hex,
+                                                                                                window,
+                                                                                                cx,
+                                                                                            );
+                                                                                            execute_action_async(
+                                                                                                this.store.clone(),
+                                                                                                Some(window.window_handle()),
+                                                                                                format!("{dn} · {zn}"),
+                                                                                                "Zone Color".to_string(),
+                                                                                                RgbAction::SetColor {
+                                                                                                    hex: hex.to_string(),
+                                                                                                    percent: 100,
+                                                                                                },
+                                                                                                DeviceTarget::Specific {
+                                                                                                    ids: vec![],
+                                                                                                    zones: vec![ZoneTarget {
+                                                                                                        device_id: dev_id,
+                                                                                                        zone_id,
+                                                                                                    }],
+                                                                                                },
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ))
+                                                                            }),
+                                                                        )
+                                                                        .when_some(
+                                                                            zone_picker,
+                                                                            |this, picker| {
+                                                                                this.child(
+                                                                                    ColorPicker::new(
+                                                                                        &picker,
+                                                                                    )
+                                                                                    .xsmall()
+                                                                                    .anchor(
+                                                                                        Anchor::TopRight,
+                                                                                    ),
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .child(
+                                                                            Button::new((
+                                                                                "zone-off",
+                                                                                key_base,
+                                                                            ))
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .icon(IconName::Power)
+                                                                            .label("Off")
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    if zero_resizable {
+                                                                                        this.open_zone_size_editor(
+                                                                                            dev_id,
+                                                                                            zone_id,
+                                                                                            0,
+                                                                                            leds_min,
+                                                                                            leds_max,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                        push_toast(
+                                                                                            window,
+                                                                                            format!("Set LED count for \"{z_name_off}\" first."),
+                                                                                            false,
+                                                                                            cx,
+                                                                                        );
+                                                                                        return;
+                                                                                    }
+                                                                                    this.sync_device_and_zone_pickers(
+                                                                                        dev_id,
+                                                                                        Some(zone_id),
+                                                                                        "000000",
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                    execute_action_async(
+                                                                                        this.store.clone(),
+                                                                                        Some(window.window_handle()),
+                                                                                        format!(
+                                                                                            "{dev_label_off} · {z_name_off}"
+                                                                                        ),
+                                                                                        "Zone Off"
+                                                                                            .to_string(),
+                                                                                        RgbAction::TurnOff,
+                                                                                        DeviceTarget::Specific {
+                                                                                            ids: vec![],
+                                                                                            zones: vec![ZoneTarget {
+                                                                                                device_id: dev_id,
+                                                                                                zone_id,
+                                                                                            }],
+                                                                                        },
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            )),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .when(is_editing_size, |this| {
+                                                            let z_lbl = format!(
+                                                                "{dev_label_resize} · {z_name_resize}"
                                                             );
-                                                        },
-                                                    )),
-                                            ),
-                                    )
+                                                            this.child(Separator::horizontal())
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .flex_wrap()
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .items_center()
+                                                                                .gap_1()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(format!(
+                                                                                            "LEDs ({leds_min}–{leds_max}):"
+                                                                                        )),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("zsz-m10", key_base))
+                                                                                        .outline()
+                                                                                        .xsmall()
+                                                                                        .label("-10")
+                                                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                            this.adjust_zone_size_input(-10, leds_min, leds_max, window, cx);
+                                                                                        })),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("zsz-m1", key_base))
+                                                                                        .outline()
+                                                                                        .xsmall()
+                                                                                        .label("-1")
+                                                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                            this.adjust_zone_size_input(-1, leds_min, leds_max, window, cx);
+                                                                                        })),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .w(px(68.))
+                                                                                        .child(
+                                                                                            Input::new(
+                                                                                                &self.zone_size_input,
+                                                                                            )
+                                                                                            .xsmall(),
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("zsz-p1", key_base))
+                                                                                        .outline()
+                                                                                        .xsmall()
+                                                                                        .label("+1")
+                                                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                            this.adjust_zone_size_input(1, leds_min, leds_max, window, cx);
+                                                                                        })),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("zsz-p10", key_base))
+                                                                                        .outline()
+                                                                                        .xsmall()
+                                                                                        .label("+10")
+                                                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                            this.adjust_zone_size_input(10, leds_min, leds_max, window, cx);
+                                                                                        })),
+                                                                                )
+                                                                                .children(
+                                                                                    size_presets.into_iter().enumerate().map(|(pi, preset)| {
+                                                                                        Button::new(("zsz-pre", key_base + pi))
+                                                                                            .ghost()
+                                                                                            .xsmall()
+                                                                                            .label(preset.to_string())
+                                                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                                this.set_zone_size_input_value(preset, window, cx);
+                                                                                            }))
+                                                                                    }),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .items_center()
+                                                                                .gap_1()
+                                                                                .child(
+                                                                                    Button::new(("zsz-apply", key_base))
+                                                                                        .primary()
+                                                                                        .xsmall()
+                                                                                        .icon(IconName::Check)
+                                                                                        .label("Apply")
+                                                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                            this.apply_zone_size_edit(
+                                                                                                dev_id,
+                                                                                                zone_id,
+                                                                                                leds_min,
+                                                                                                leds_max,
+                                                                                                z_lbl.clone(),
+                                                                                                window,
+                                                                                                cx,
+                                                                                            );
+                                                                                        })),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("zsz-cancel", key_base))
+                                                                                        .ghost()
+                                                                                        .xsmall()
+                                                                                        .icon(IconName::X)
+                                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                                            this.editing_zone_size = None;
+                                                                                            cx.notify();
+                                                                                        })),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                        })
+                                                })),
+                                        )
+                                    })
                             })),
                     )
                     .child(
@@ -1388,7 +2314,8 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_device_pickers(window, cx);
         let theme = cx.theme().clone();
         v_flex()
             .size_full()

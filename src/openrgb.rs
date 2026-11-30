@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -7,8 +8,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config;
 use crate::model::{
-    DeviceTarget, RgbAction, RgbDevice, format_rgb_hex, parse_hex_rgb, scale_rgb_brightness,
+    DeviceTarget, RgbAction, RgbDevice, RgbZone, ZoneColorAssignment, ZoneTarget, format_rgb_hex,
+    parse_hex_rgb, scale_rgb_brightness,
 };
 
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -27,7 +30,9 @@ const PKT_SET_CLIENT_NAME: u32 = 50;
 const PKT_DEVICE_LIST_UPDATED: u32 = 100;
 const PKT_REQUEST_PROFILE_LIST: u32 = 150;
 const PKT_REQUEST_LOAD_PROFILE: u32 = 152;
+const PKT_RESIZE_ZONE: u32 = 1000;
 const PKT_UPDATE_LEDS: u32 = 1050;
+const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_UPDATE_MODE: u32 = 1101;
 
 // OpenRGB mode flags & color modes
@@ -177,6 +182,29 @@ pub fn refresh_hardware() -> (bool, Vec<RgbDevice>, Vec<String>, Option<String>)
                 Err(e) => (Vec::new(), Some(e)),
             };
             (true, devices, profiles, dev_err.or(prof_err))
+        }
+    }
+}
+
+/// Resize a resizable OpenRGB zone (e.g. an ARGB header like `JRAINBOW1`), persist the
+/// size in `~/.config/openrgb-ruler/zone_sizes.json`, and return the refreshed `RgbDevice`.
+pub fn resize_zone(device_id: u32, zone_id: u32, new_size: u32) -> Result<RgbDevice, String> {
+    let mut guard = backend()
+        .lock()
+        .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+    match guard.resize_zone_sdk(device_id, zone_id, new_size) {
+        Ok(dev) => Ok(dev),
+        Err(sdk_err) => {
+            if !has_openrgb_binary() || !sdk_err.starts_with("OpenRGB SDK unavailable") {
+                return Err(sdk_err);
+            }
+            resize_zone_cli(device_id, zone_id, new_size)
+                .map_err(|cli_err| format!("{cli_err} ({sdk_err})"))?;
+            let devices = refresh_devices_cli()?;
+            devices
+                .into_iter()
+                .find(|d| d.id == device_id)
+                .ok_or_else(|| format!("Device #{device_id} not found after resize"))
         }
     }
 }
@@ -336,18 +364,64 @@ impl OpenRgbBackend {
     }
 
     fn refresh_hardware_sdk(&mut self) -> Result<(Vec<RgbDevice>, Vec<String>), String> {
+        let saved_sizes = config::load_zone_sizes();
         self.with_reconnect(|client| {
             let count = client.request_controller_count()?;
             let mut devices = Vec::with_capacity(count as usize);
             for id in 0..count {
                 let ctrl = client.request_controller_data(id)?;
-                devices.push(RgbDevice {
-                    id,
-                    name: ctrl.name,
-                });
+                let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, &saved_sizes)?;
+                devices.push(ctrl.into_rgb_device(id));
             }
             let profiles = client.request_profile_list().unwrap_or_default();
             Ok((devices, profiles))
+        })
+    }
+
+    fn resize_zone_sdk(
+        &mut self,
+        device_id: u32,
+        zone_id: u32,
+        new_size: u32,
+    ) -> Result<RgbDevice, String> {
+        self.with_reconnect(|client| {
+            let count = client.request_controller_count()?;
+            if device_id >= count {
+                return Err(SdkError::Logical(format!(
+                    "Device #{device_id} not found (OpenRGB reports {count} device(s))"
+                )));
+            }
+            let ctrl = client.request_controller_data(device_id)?;
+            let Some(zone) = ctrl.zones.get(zone_id as usize) else {
+                return Err(SdkError::Logical(format!(
+                    "Zone #{zone_id} not found on device #{device_id} \"{}\"",
+                    ctrl.name
+                )));
+            };
+            if zone.leds_max <= zone.leds_min {
+                return Err(SdkError::Logical(format!(
+                    "Zone \"{}\" on {} has a fixed LED count ({}) and cannot be resized",
+                    zone.name, ctrl.name, zone.leds_count
+                )));
+            }
+            if new_size < zone.leds_min || new_size > zone.leds_max {
+                return Err(SdkError::Logical(format!(
+                    "LED count for \"{}\" must be between {} and {}",
+                    zone.name, zone.leds_min, zone.leds_max
+                )));
+            }
+
+            let dev_name = ctrl.name.clone();
+            let zone_name = zone.name.clone();
+            client.resize_zone(device_id, zone_id, new_size)?;
+            client.flush()?;
+
+            if let Err(e) = config::save_zone_size(&dev_name, &zone_name, new_size) {
+                eprintln!("[openrgb] failed to persist zone size: {e}");
+            }
+
+            let updated = client.request_controller_data(device_id)?;
+            Ok(updated.into_rgb_device(device_id))
         })
     }
 
@@ -357,7 +431,7 @@ impl OpenRgbBackend {
         target: &DeviceTarget,
         force_mode_update: bool,
     ) -> Result<(), String> {
-        // Validate hex color before touching the wire
+        // Validate hex colors before touching the wire
         let parsed_color = match action {
             RgbAction::SetColor { hex, percent } => {
                 let (r, g, b) = parse_hex_rgb(hex)
@@ -372,6 +446,32 @@ impl OpenRgbBackend {
             _ => None,
         };
 
+        let parsed_zone_assignments = match action {
+            RgbAction::SetZoneColors { assignments } => {
+                if assignments.is_empty() {
+                    return Err("Add at least one device or zone color assignment".into());
+                }
+                let mut resolved = Vec::with_capacity(assignments.len());
+                for a in assignments {
+                    let rgb = if a.turn_off {
+                        (0, 0, 0)
+                    } else {
+                        let (r, g, b) = parse_hex_rgb(&a.hex)
+                            .ok_or_else(|| format!("Invalid hex color: {}", a.hex))?;
+                        if a.percent >= 100 {
+                            (r, g, b)
+                        } else {
+                            scale_rgb_brightness(r, g, b, a.percent)
+                        }
+                    };
+                    resolved.push((a.device_id, a.zone_id, rgb, a.turn_off));
+                }
+                Some(resolved)
+            }
+            _ => None,
+        };
+
+        let saved_sizes = config::load_zone_sizes();
         self.with_reconnect(|client| match action {
             RgbAction::LoadProfile { name } => {
                 let requested = name.trim();
@@ -398,20 +498,127 @@ impl OpenRgbBackend {
                 }
             }
             RgbAction::TurnOff => {
-                let ids = resolve_target_ids(client, target)?;
-                for id in ids {
+                let resolved = resolve_targets(client, target)?;
+                for id in resolved.whole_devices {
                     let ctrl = client.request_controller_data(id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, &saved_sizes)?;
                     apply_turn_off(client, id, &ctrl, force_mode_update)?;
+                }
+                let single_zone_only = resolved.zone_only_count == 1 && !resolved.has_whole_devices;
+                for (dev_id, zone_ids) in resolved.device_zones {
+                    let ctrl = client.request_controller_data(dev_id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, &saved_sizes)?;
+                    let mut mode_synced = false;
+                    for zone_id in zone_ids {
+                        apply_zone_color(
+                            client,
+                            dev_id,
+                            &ctrl,
+                            zone_id,
+                            0,
+                            0,
+                            0,
+                            false,
+                            force_mode_update,
+                            single_zone_only,
+                            &mut mode_synced,
+                        )?;
+                    }
                 }
                 client.flush()?;
                 Ok(())
             }
             RgbAction::SetColor { .. } => {
                 let (r, g, b) = parsed_color.expect("validated above");
-                let ids = resolve_target_ids(client, target)?;
-                for id in ids {
+                let resolved = resolve_targets(client, target)?;
+                for id in resolved.whole_devices {
                     let ctrl = client.request_controller_data(id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, &saved_sizes)?;
                     apply_set_color(client, id, &ctrl, r, g, b, force_mode_update)?;
+                }
+                let single_zone_only = resolved.zone_only_count == 1 && !resolved.has_whole_devices;
+                for (dev_id, zone_ids) in resolved.device_zones {
+                    let ctrl = client.request_controller_data(dev_id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, &saved_sizes)?;
+                    let mut mode_synced = false;
+                    for zone_id in zone_ids {
+                        apply_zone_color(
+                            client,
+                            dev_id,
+                            &ctrl,
+                            zone_id,
+                            r,
+                            g,
+                            b,
+                            true,
+                            force_mode_update,
+                            single_zone_only,
+                            &mut mode_synced,
+                        )?;
+                    }
+                }
+                client.flush()?;
+                Ok(())
+            }
+            RgbAction::SetZoneColors { .. } => {
+                let items = parsed_zone_assignments.as_ref().expect("validated above");
+                let count = client.request_controller_count()?;
+
+                // Group assignments by device_id so we query controller data and sync mode once per device.
+                let mut grouped: BTreeMap<u32, Vec<(Option<u32>, (u8, u8, u8), bool)>> =
+                    BTreeMap::new();
+                for &(dev_id, zone_id, rgb, turn_off) in items {
+                    if dev_id >= count {
+                        return Err(SdkError::Logical(format!(
+                            "Target device #{dev_id} not found (OpenRGB reports {count} device(s))"
+                        )));
+                    }
+                    grouped
+                        .entry(dev_id)
+                        .or_default()
+                        .push((zone_id, rgb, turn_off));
+                }
+
+                let single_item = items.len() == 1;
+                for (dev_id, entries) in grouped {
+                    let ctrl = client.request_controller_data(dev_id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, &saved_sizes)?;
+                    let mut mode_synced = false;
+                    for (zone_opt, (r, g, b), turn_off) in entries {
+                        match zone_opt {
+                            None => {
+                                if turn_off {
+                                    apply_turn_off(client, dev_id, &ctrl, force_mode_update)?;
+                                } else {
+                                    apply_set_color(
+                                        client,
+                                        dev_id,
+                                        &ctrl,
+                                        r,
+                                        g,
+                                        b,
+                                        force_mode_update,
+                                    )?;
+                                }
+                                mode_synced = true;
+                            }
+                            Some(zone_id) => {
+                                apply_zone_color(
+                                    client,
+                                    dev_id,
+                                    &ctrl,
+                                    zone_id,
+                                    r,
+                                    g,
+                                    b,
+                                    !turn_off,
+                                    force_mode_update,
+                                    single_item,
+                                    &mut mode_synced,
+                                )?;
+                            }
+                        }
+                    }
                 }
                 client.flush()?;
                 Ok(())
@@ -423,6 +630,37 @@ impl OpenRgbBackend {
 impl Drop for OpenRgbBackend {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// If the controller has any resizable zone currently at 0 LEDs whose size was saved in
+/// `zone_sizes.json`, automatically send `PKT_RESIZE_ZONE` and re-read controller data.
+fn maybe_restore_saved_zone_sizes(
+    client: &mut SdkClient,
+    device_id: u32,
+    ctrl: SdkController,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<SdkController, SdkError> {
+    if saved_sizes.is_empty() {
+        return Ok(ctrl);
+    }
+    let mut resized = false;
+    for (z_idx, z) in ctrl.zones.iter().enumerate() {
+        if z.leds_count == 0 && z.leds_max > z.leds_min {
+            let key = config::zone_size_key(&ctrl.name, &z.name);
+            if let Some(&saved) = saved_sizes.get(&key) {
+                if saved > 0 && saved >= z.leds_min && saved <= z.leds_max {
+                    client.resize_zone(device_id, z_idx as u32, saved)?;
+                    resized = true;
+                }
+            }
+        }
+    }
+    if resized {
+        client.flush()?;
+        client.request_controller_data(device_id)
+    } else {
+        Ok(ctrl)
     }
 }
 
@@ -461,24 +699,66 @@ fn wait_for_initial_devices(client: &mut SdkClient) {
     }
 }
 
-fn resolve_target_ids(client: &mut SdkClient, target: &DeviceTarget) -> Result<Vec<u32>, SdkError> {
+struct ResolvedTargets {
+    whole_devices: Vec<u32>,
+    device_zones: BTreeMap<u32, Vec<u32>>,
+    has_whole_devices: bool,
+    zone_only_count: usize,
+}
+
+fn resolve_targets(
+    client: &mut SdkClient,
+    target: &DeviceTarget,
+) -> Result<ResolvedTargets, SdkError> {
     let count = client.request_controller_count()?;
     match target {
-        DeviceTarget::All => Ok((0..count).collect()),
-        DeviceTarget::Specific { ids } => {
-            let mut valid = Vec::new();
+        DeviceTarget::All => {
+            let whole_devices: Vec<u32> = (0..count).collect();
+            let has_whole_devices = !whole_devices.is_empty();
+            Ok(ResolvedTargets {
+                whole_devices,
+                device_zones: BTreeMap::new(),
+                has_whole_devices,
+                zone_only_count: 0,
+            })
+        }
+        DeviceTarget::Specific { ids, zones } => {
+            let mut whole_devices = Vec::new();
             for &id in ids {
-                if id < count && !valid.contains(&id) {
-                    valid.push(id);
+                if id < count && !whole_devices.contains(&id) {
+                    whole_devices.push(id);
                 }
             }
-            if valid.is_empty() && !ids.is_empty() {
+
+            let mut device_zones: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            let mut zone_only_count = 0usize;
+            for ZoneTarget { device_id, zone_id } in zones {
+                if *device_id >= count {
+                    continue;
+                }
+                // Whole device selection supersedes individual zone entries on that device.
+                if whole_devices.contains(device_id) {
+                    continue;
+                }
+                let list = device_zones.entry(*device_id).or_default();
+                if !list.contains(zone_id) {
+                    list.push(*zone_id);
+                    zone_only_count += 1;
+                }
+            }
+
+            if whole_devices.is_empty() && device_zones.is_empty() && (!ids.is_empty() || !zones.is_empty()) {
                 return Err(SdkError::Logical(format!(
-                    "Target device(s) {:?} not found (OpenRGB reports {count} device(s))",
-                    ids
+                    "Target device(s)/zone(s) not found (OpenRGB reports {count} device(s))"
                 )));
             }
-            Ok(valid)
+            let has_whole_devices = !whole_devices.is_empty();
+            Ok(ResolvedTargets {
+                whole_devices,
+                device_zones,
+                has_whole_devices,
+                zone_only_count,
+            })
         }
     }
 }
@@ -503,12 +783,63 @@ struct SdkMode {
     colors: Vec<[u8; 4]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SdkZone {
+    name: String,
+    leds_min: u32,
+    leds_max: u32,
+    leds_count: u32,
+}
+
 #[derive(Clone, Debug)]
 struct SdkController {
     name: String,
     active_mode: i32,
     modes: Vec<SdkMode>,
+    zones: Vec<SdkZone>,
     num_leds: usize,
+    led_colors: Vec<[u8; 4]>,
+}
+
+impl SdkController {
+    fn into_rgb_device(self, id: u32) -> RgbDevice {
+        let mut offset = 0usize;
+        let zones = self
+            .zones
+            .into_iter()
+            .enumerate()
+            .map(|(z_idx, z)| {
+                let count = z.leds_count as usize;
+                let current_hex = if count > 0 && offset < self.led_colors.len() {
+                    let end = (offset + count).min(self.led_colors.len());
+                    let slice = &self.led_colors[offset..end];
+                    let rep = slice
+                        .iter()
+                        .copied()
+                        .find(|c| c[0] != 0 || c[1] != 0 || c[2] != 0)
+                        .or_else(|| slice.first().copied());
+                    rep.map(|[r, g, b, _]| format_rgb_hex(r, g, b))
+                } else {
+                    None
+                };
+                offset = offset.saturating_add(count);
+                RgbZone {
+                    id: z_idx as u32,
+                    name: z.name,
+                    leds_count: z.leds_count,
+                    leds_min: z.leds_min,
+                    leds_max: z.leds_max,
+                    current_hex,
+                }
+            })
+            .collect();
+
+        RgbDevice {
+            id,
+            name: self.name,
+            zones,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,6 +850,10 @@ enum SelectedMode {
 
 fn mode_supports_color(mode: &SdkMode) -> bool {
     (mode.flags & (MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_MODE_SPECIFIC_COLOR)) != 0
+}
+
+fn mode_supports_per_led(mode: &SdkMode) -> bool {
+    (mode.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
 }
 
 fn select_mode_for_color(ctrl: &SdkController) -> Option<usize> {
@@ -543,16 +878,41 @@ fn select_mode_for_color(ctrl: &SdkController) -> Option<usize> {
             return Some(active);
         }
     }
-    if let Some(idx) = ctrl
-        .modes
-        .iter()
-        .position(|m| (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0)
-    {
+    if let Some(idx) = ctrl.modes.iter().position(mode_supports_per_led) {
         return Some(idx);
     }
     ctrl.modes
         .iter()
         .position(|m| (m.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0)
+}
+
+/// Prefer a mode that supports per-LED colors so individual RGB headers/zones
+/// can each have their own independent color.
+fn select_mode_for_per_led_color(ctrl: &SdkController) -> Option<usize> {
+    let find_named = |target: &str| {
+        ctrl.modes
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(target) && mode_supports_per_led(m))
+    };
+
+    if let Some(idx) = find_named("Static") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named("Direct") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named("Custom") {
+        return Some(idx);
+    }
+    if let Ok(active) = usize::try_from(ctrl.active_mode) {
+        if ctrl.modes.get(active).is_some_and(mode_supports_per_led) {
+            return Some(active);
+        }
+    }
+    if let Some(idx) = ctrl.modes.iter().position(mode_supports_per_led) {
+        return Some(idx);
+    }
+    select_mode_for_color(ctrl)
 }
 
 fn select_mode_for_off(ctrl: &SdkController) -> Option<SelectedMode> {
@@ -612,6 +972,85 @@ fn apply_set_color(
             }
             Ok(())
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_zone_color(
+    client: &mut SdkClient,
+    device_id: u32,
+    ctrl: &SdkController,
+    zone_id: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    ensure_nonzero_brightness: bool,
+    force_mode_update: bool,
+    error_on_zero_leds: bool,
+    mode_already_synced: &mut bool,
+) -> Result<(), SdkError> {
+    let Some(zone) = ctrl.zones.get(zone_id as usize) else {
+        return Err(SdkError::Logical(format!(
+            "Zone #{zone_id} not found on device #{device_id} \"{}\" (has {} zone(s))",
+            ctrl.name,
+            ctrl.zones.len()
+        )));
+    };
+
+    if zone.leds_count == 0 {
+        if error_on_zero_leds {
+            return Err(SdkError::Logical(format!(
+                "Zone \"{}\" on {} has 0 LEDs configured — click \"Set Size\" on this zone to configure its LED count",
+                zone.name, ctrl.name
+            )));
+        }
+        return Ok(());
+    }
+
+    match select_mode_for_per_led_color(ctrl) {
+        Some(mode_idx) => {
+            let mut mode = ctrl.modes[mode_idx].clone();
+            let mut brightness_adjusted = false;
+
+            if ensure_nonzero_brightness
+                && (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0
+                && mode.brightness == 0
+                && mode.brightness_max > 0
+            {
+                mode.brightness = mode.brightness_max;
+                brightness_adjusted = true;
+            }
+
+            if mode_supports_per_led(&mode) {
+                if !*mode_already_synced {
+                    let need_mode_switch = force_mode_update
+                        || ctrl.active_mode != mode_idx as i32
+                        || mode.color_mode != MODE_COLORS_PER_LED
+                        || brightness_adjusted;
+                    if need_mode_switch {
+                        mode.color_mode = MODE_COLORS_PER_LED;
+                        client.update_mode(device_id, mode_idx as i32, &mode)?;
+                    }
+                    *mode_already_synced = true;
+                }
+                client.update_zone_leds(device_id, zone_id, zone.leds_count as usize, [r, g, b, 0])
+            } else {
+                // Controller has no per-LED color support; fall back to mode-specific color.
+                *mode_already_synced = true;
+                apply_color_with_mode(
+                    client,
+                    device_id,
+                    ctrl,
+                    mode_idx,
+                    r,
+                    g,
+                    b,
+                    ensure_nonzero_brightness,
+                    force_mode_update,
+                )
+            }
+        }
+        None => client.update_zone_leds(device_id, zone_id, zone.leds_count as usize, [r, g, b, 0]),
     }
 }
 
@@ -843,6 +1282,29 @@ impl SdkClient {
         self.send_packet(device_idx, PKT_UPDATE_LEDS, &payload)?;
         Ok(())
     }
+
+    fn update_zone_leds(
+        &mut self,
+        device_idx: u32,
+        zone_idx: u32,
+        num_leds: usize,
+        color: [u8; 4],
+    ) -> Result<(), SdkError> {
+        let payload = encode_update_zone_leds_payload(zone_idx, num_leds, color);
+        self.send_packet(device_idx, PKT_UPDATE_ZONE_LEDS, &payload)?;
+        Ok(())
+    }
+
+    fn resize_zone(
+        &mut self,
+        device_idx: u32,
+        zone_idx: u32,
+        new_size: u32,
+    ) -> Result<(), SdkError> {
+        let payload = encode_resize_zone_payload(zone_idx, new_size);
+        self.send_packet(device_idx, PKT_RESIZE_ZONE, &payload)?;
+        Ok(())
+    }
 }
 
 // ── Binary Serialization / Deserialization Helpers ───────────────────────────
@@ -855,6 +1317,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
@@ -956,12 +1422,13 @@ fn parse_controller_data(buf: &[u8], protocol_ver: u32) -> Result<SdkController,
     }
 
     let num_zones = c.read_u16()? as usize;
+    let mut zones = Vec::with_capacity(num_zones);
     for _ in 0..num_zones {
-        let _z_name = c.read_string()?;
+        let z_name = c.read_string()?;
         let _z_type = c.read_i32()?;
-        let _leds_min = c.read_u32()?;
-        let _leds_max = c.read_u32()?;
-        let _leds_count = c.read_u32()?;
+        let leds_min = c.read_u32()?;
+        let leds_max = c.read_u32()?;
+        let leds_count = c.read_u32()?;
         let matrix_len = c.read_u16()? as usize;
         let _matrix = c.read_bytes(matrix_len)?;
         if protocol_ver >= 4 {
@@ -973,15 +1440,45 @@ fn parse_controller_data(buf: &[u8], protocol_ver: u32) -> Result<SdkController,
                 let _s_leds = c.read_u32()?;
             }
         }
+        zones.push(SdkZone {
+            name: z_name,
+            leds_min,
+            leds_max,
+            leds_count,
+        });
     }
 
     let num_leds = c.read_u16()? as usize;
+    let mut led_colors = Vec::new();
+    if c.remaining() > 0 {
+        let mut leds_ok = true;
+        for _ in 0..num_leds {
+            if c.read_string().is_err() || c.read_u32().is_err() {
+                leds_ok = false;
+                break;
+            }
+        }
+        if leds_ok && c.remaining() >= 2 {
+            if let Ok(num_colors) = c.read_u16() {
+                let count = num_colors as usize;
+                led_colors.reserve(count);
+                for _ in 0..count {
+                    match c.read_bytes(4) {
+                        Ok(rgba) => led_colors.push([rgba[0], rgba[1], rgba[2], rgba[3]]),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
 
     Ok(SdkController {
         name,
         active_mode,
         modes,
+        zones,
         num_leds,
+        led_colors,
     })
 }
 
@@ -1048,27 +1545,143 @@ fn encode_update_leds_payload(num_leds: usize, color: [u8; 4]) -> Vec<u8> {
     out
 }
 
+fn encode_update_zone_leds_payload(zone_idx: u32, num_leds: usize, color: [u8; 4]) -> Vec<u8> {
+    let count = num_leds.min(u16::MAX as usize);
+    let total_len = (4 + 4 + 2 + count * 4) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&zone_idx.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for _ in 0..count {
+        out.extend_from_slice(&color);
+    }
+    out
+}
+
+fn encode_resize_zone_payload(zone_idx: u32, new_size: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&(zone_idx as i32).to_le_bytes());
+    out[4..8].copy_from_slice(&(new_size as i32).to_le_bytes());
+    out
+}
+
 // ── CLI Fallback (only used if SDK server is completely unavailable) ─────────
+
+fn resize_zone_cli(device_id: u32, zone_id: u32, new_size: u32) -> Result<(), String> {
+    let output = Command::new("openrgb")
+        .args([
+            "--noautoconnect",
+            "--device",
+            &device_id.to_string(),
+            "--zone",
+            &zone_id.to_string(),
+            "--size",
+            &new_size.to_string(),
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run openrgb: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        Err(format!("OpenRGB resize error: {detail}"))
+    }
+}
+
+fn format_scaled_hex(hex: &str, percent: u8) -> String {
+    if let Some((r, g, b)) = parse_hex_rgb(hex) {
+        if percent >= 100 {
+            format_rgb_hex(r, g, b)
+        } else {
+            let (sr, sg, sb) = scale_rgb_brightness(r, g, b, percent);
+            format_rgb_hex(sr, sg, sb)
+        }
+    } else {
+        hex.trim().trim_start_matches('#').to_uppercase()
+    }
+}
 
 fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
     let mut cmd = Command::new("openrgb");
     cmd.arg("--noautoconnect");
-    let args = action_to_args(action);
-    match target {
-        DeviceTarget::All => {
-            cmd.args(&args);
+
+    if let RgbAction::SetZoneColors { assignments } = action {
+        if assignments.is_empty() {
+            return Err("Add at least one device or zone color assignment".into());
         }
-        DeviceTarget::Specific { ids } => {
-            if matches!(action, RgbAction::LoadProfile { .. }) || ids.is_empty() {
-                cmd.args(&args);
+        for ZoneColorAssignment {
+            device_id,
+            zone_id,
+            hex,
+            percent,
+            turn_off,
+        } in assignments
+        {
+            cmd.args(["--device", &device_id.to_string()]);
+            if let Some(z) = zone_id {
+                cmd.args(["--zone", &z.to_string()]);
+                let color_hex = if *turn_off {
+                    "000000".to_string()
+                } else {
+                    format_scaled_hex(hex, *percent)
+                };
+                cmd.args(["-m", "Static", "-c", &color_hex]);
+            } else if *turn_off {
+                cmd.args(["-m", "Off"]);
             } else {
-                for id in ids {
-                    cmd.args(["--device", &id.to_string()]);
+                let color_hex = format_scaled_hex(hex, *percent);
+                cmd.args(["-m", "Static", "-c", &color_hex]);
+            }
+        }
+    } else {
+        let args = action_to_args(action);
+        match target {
+            DeviceTarget::All => {
+                cmd.args(&args);
+            }
+            DeviceTarget::Specific { ids, zones } => {
+                if matches!(action, RgbAction::LoadProfile { .. })
+                    || (ids.is_empty() && zones.is_empty())
+                {
                     cmd.args(&args);
+                } else {
+                    for id in ids {
+                        cmd.args(["--device", &id.to_string()]);
+                        cmd.args(&args);
+                    }
+                    for z in zones {
+                        if ids.contains(&z.device_id) {
+                            continue;
+                        }
+                        cmd.args([
+                            "--device",
+                            &z.device_id.to_string(),
+                            "--zone",
+                            &z.zone_id.to_string(),
+                        ]);
+                        match action {
+                            // Never switch the whole controller to `-m Off` when targeting a single zone.
+                            RgbAction::TurnOff => {
+                                cmd.args(["-m", "Static", "-c", "000000"]);
+                            }
+                            _ => {
+                                cmd.args(&args);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
     let output = cmd
         .output()
         .map_err(|e| format!("Failed to run openrgb: {e}"))?;
@@ -1119,15 +1732,37 @@ fn refresh_profiles_cli() -> Result<Vec<String>, String> {
 }
 
 fn parse_devices_output(stdout: &str) -> Vec<RgbDevice> {
-    let mut devices = Vec::new();
+    let mut devices: Vec<RgbDevice> = Vec::new();
     for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(colon) = line.find(": ") {
-            let idx_str = &line[..colon];
+        let trimmed = line.trim();
+        if let Some(zones_str) = trimmed.strip_prefix("Zones:") {
+            if let Some(last_dev) = devices.last_mut() {
+                for (z_idx, raw) in zones_str.split(',').enumerate() {
+                    let z_name = raw.trim().trim_matches('\'').trim().to_string();
+                    if !z_name.is_empty() {
+                        last_dev.zones.push(RgbZone {
+                            id: z_idx as u32,
+                            name: z_name,
+                            leds_count: 0,
+                            leds_min: 0,
+                            leds_max: 0,
+                            current_hex: None,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(colon) = trimmed.find(": ") {
+            let idx_str = &trimmed[..colon];
             if let Ok(id) = idx_str.trim().parse::<u32>() {
-                let name = line[colon + 2..].trim().to_string();
+                let name = trimmed[colon + 2..].trim().to_string();
                 if !name.is_empty() {
-                    devices.push(RgbDevice { id, name });
+                    devices.push(RgbDevice {
+                        id,
+                        name,
+                        zones: Vec::new(),
+                    });
                 }
             }
         }
@@ -1147,16 +1782,7 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
     match action {
         RgbAction::TurnOff => vec!["-m".to_string(), "Off".to_string()],
         RgbAction::SetColor { hex, percent } => {
-            let scaled_hex = if let Some((r, g, b)) = parse_hex_rgb(hex) {
-                if *percent >= 100 {
-                    format_rgb_hex(r, g, b)
-                } else {
-                    let (sr, sg, sb) = scale_rgb_brightness(r, g, b, *percent);
-                    format_rgb_hex(sr, sg, sb)
-                }
-            } else {
-                hex.trim().trim_start_matches('#').to_uppercase()
-            };
+            let scaled_hex = format_scaled_hex(hex, *percent);
             vec![
                 "-m".to_string(),
                 "Static".to_string(),
@@ -1164,6 +1790,7 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
                 scaled_hex,
             ]
         }
+        RgbAction::SetZoneColors { .. } => Vec::new(),
         RgbAction::LoadProfile { name } => vec!["-p".to_string(), name.clone()],
     }
 }
@@ -1219,15 +1846,22 @@ mod tests {
         let dev_out = "\
 Attempting to connect to local OpenRGB server.
 0: Corsair Vengeance RGB DDR5
+  Zones: 'DRAM'
 1: Palit GeForce RTX 5070 Ti GamingPro-S
   Type: GPU
 2: MSI PRO Z790-A MAX WIFI (MS-7E07)
+  Zones: 'JRGB1', 'JARGB_V2_1', 'JARGB_V2_2', 'Onboard LEDs'
 ";
         let devices = parse_devices_output(dev_out);
         assert_eq!(devices.len(), 3);
         assert_eq!(devices[0].id, 0);
         assert_eq!(devices[0].name, "Corsair Vengeance RGB DDR5");
+        assert_eq!(devices[0].zones.len(), 1);
+        assert_eq!(devices[0].zones[0].name, "DRAM");
         assert_eq!(devices[2].id, 2);
+        assert_eq!(devices[2].zones.len(), 4);
+        assert_eq!(devices[2].zones[1].name, "JARGB_V2_1");
+        assert_eq!(devices[2].zones[3].id, 3);
 
         let prof_out = "Gaming\n\nNightMode\n  Work  \n";
         let profiles = parse_profiles_output(prof_out);
@@ -1244,7 +1878,9 @@ Attempting to connect to local OpenRGB server.
                 make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
                 make_mode("Custom", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
             ],
+            zones: Vec::new(),
             num_leds: 10,
+            led_colors: Vec::new(),
         };
         assert_eq!(select_mode_for_color(&corsair), Some(0));
         assert_eq!(select_mode_for_off(&corsair), Some(SelectedMode::Color(0)));
@@ -1261,7 +1897,9 @@ Attempting to connect to local OpenRGB server.
                     MODE_COLORS_PER_LED,
                 ),
             ],
+            zones: Vec::new(),
             num_leds: 1,
+            led_colors: Vec::new(),
         };
         assert_eq!(select_mode_for_color(&palit), Some(1));
         assert_eq!(
@@ -1281,19 +1919,49 @@ Attempting to connect to local OpenRGB server.
                     MODE_COLORS_PER_LED,
                 ),
             ],
+            zones: Vec::new(),
             num_leds: 1,
+            led_colors: Vec::new(),
         };
         assert_eq!(select_mode_for_color(&msi), Some(1));
         assert_eq!(select_mode_for_off(&msi), Some(SelectedMode::Color(1)));
+
+        // Controller where Static is mode-specific only, Direct is per-LED:
+        // per-LED zone selection must prefer Direct over mode-specific Static.
+        let split_modes = SdkController {
+            name: "Mixed Controller".into(),
+            active_mode: 0,
+            modes: vec![
+                make_mode(
+                    "Static",
+                    MODE_FLAG_HAS_MODE_SPECIFIC_COLOR,
+                    MODE_COLORS_MODE_SPECIFIC,
+                ),
+                make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+            ],
+            zones: Vec::new(),
+            num_leds: 6,
+            led_colors: Vec::new(),
+        };
+        assert_eq!(select_mode_for_color(&split_modes), Some(0));
+        assert_eq!(select_mode_for_per_led_color(&split_modes), Some(1));
     }
 
     #[test]
-    fn encodes_update_leds_and_mode_payloads_with_exact_lengths() {
+    fn encodes_update_leds_zone_leds_and_mode_payloads_with_exact_lengths() {
         let leds = encode_update_leds_payload(3, [0xEF, 0x44, 0x44, 0x00]);
         assert_eq!(leds.len(), 4 + 2 + 12);
         assert_eq!(u32::from_le_bytes(leds[0..4].try_into().unwrap()), 18);
         assert_eq!(u16::from_le_bytes(leds[4..6].try_into().unwrap()), 3);
         assert_eq!(&leds[6..10], &[0xEF, 0x44, 0x44, 0x00]);
+
+        let zleds = encode_update_zone_leds_payload(2, 4, [0x06, 0xB6, 0xD4, 0x00]);
+        assert_eq!(zleds.len(), 4 + 4 + 2 + 16);
+        assert_eq!(u32::from_le_bytes(zleds[0..4].try_into().unwrap()), 26);
+        assert_eq!(u32::from_le_bytes(zleds[4..8].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(zleds[8..10].try_into().unwrap()), 4);
+        assert_eq!(&zleds[10..14], &[0x06, 0xB6, 0xD4, 0x00]);
+        assert_eq!(&zleds[22..26], &[0x06, 0xB6, 0xD4, 0x00]);
 
         let mode = make_mode("Static", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED);
         let mode_payload = encode_update_mode_payload(1, &mode, 4);
@@ -1486,6 +2154,299 @@ Attempting to connect to local OpenRGB server.
         let idx_mode = ops.iter().position(|x| *x == (1, PKT_UPDATE_MODE)).unwrap();
         let idx_leds = ops.iter().position(|x| *x == (1, PKT_UPDATE_LEDS)).unwrap();
         assert!(idx_mode < idx_leds);
+    }
+
+    fn encode_test_multizone_controller_v4(
+        name: &str,
+        active_mode: i32,
+        modes: &[SdkMode],
+        zones: &[(&str, u32, [u8; 4])],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u32.to_le_bytes()); // data_size
+        out.extend_from_slice(&0i32.to_le_bytes()); // device_type
+        encode_test_string(&mut out, name);
+        encode_test_string(&mut out, "MSI");
+        encode_test_string(&mut out, "Motherboard");
+        encode_test_string(&mut out, "1.0");
+        encode_test_string(&mut out, "SN");
+        encode_test_string(&mut out, "HID");
+        out.extend_from_slice(&(modes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&active_mode.to_le_bytes());
+        for m in modes {
+            encode_test_string(&mut out, &m.name);
+            out.extend_from_slice(&m.value.to_le_bytes());
+            out.extend_from_slice(&m.flags.to_le_bytes());
+            out.extend_from_slice(&m.speed_min.to_le_bytes());
+            out.extend_from_slice(&m.speed_max.to_le_bytes());
+            out.extend_from_slice(&m.brightness_min.to_le_bytes());
+            out.extend_from_slice(&m.brightness_max.to_le_bytes());
+            out.extend_from_slice(&m.colors_min.to_le_bytes());
+            out.extend_from_slice(&m.colors_max.to_le_bytes());
+            out.extend_from_slice(&m.speed.to_le_bytes());
+            out.extend_from_slice(&m.brightness.to_le_bytes());
+            out.extend_from_slice(&m.direction.to_le_bytes());
+            out.extend_from_slice(&m.color_mode.to_le_bytes());
+            out.extend_from_slice(&(m.colors.len() as u16).to_le_bytes());
+            for c in &m.colors {
+                out.extend_from_slice(c);
+            }
+        }
+        out.extend_from_slice(&(zones.len() as u16).to_le_bytes());
+        let mut total_leds = 0u32;
+        for &(z_name, count, _) in zones {
+            encode_test_string(&mut out, z_name);
+            out.extend_from_slice(&1i32.to_le_bytes()); // linear
+            out.extend_from_slice(&0u32.to_le_bytes()); // leds_min
+            out.extend_from_slice(&240u32.to_le_bytes()); // leds_max
+            out.extend_from_slice(&count.to_le_bytes()); // leds_count
+            out.extend_from_slice(&0u16.to_le_bytes()); // matrix_len
+            out.extend_from_slice(&0u16.to_le_bytes()); // num_segments (v4)
+            total_leds += count;
+        }
+        out.extend_from_slice(&(total_leds as u16).to_le_bytes());
+        for i in 0..total_leds {
+            encode_test_string(&mut out, &format!("LED {i}"));
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        out.extend_from_slice(&(total_leds as u16).to_le_bytes());
+        for &(_, count, color) in zones {
+            for _ in 0..count {
+                out.extend_from_slice(&color);
+            }
+        }
+        let len = out.len() as u32;
+        out[0..4].copy_from_slice(&len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn parses_multizone_controller_and_updates_individual_zones() {
+        use std::net::TcpListener;
+
+        let mobo_bytes = encode_test_multizone_controller_v4(
+            "MSI PRO Z790-A MAX WIFI (MS-7E07)",
+            0,
+            &[
+                make_mode("Off", 0, 0),
+                make_mode(
+                    "Static",
+                    MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS,
+                    MODE_COLORS_PER_LED,
+                ),
+            ],
+            &[
+                ("JRGB1", 1, [0xEF, 0x44, 0x44, 0x00]),
+                ("JARGB_V2_1", 8, [0x06, 0xB6, 0xD4, 0x00]),
+                ("JARGB_V2_2", 0, [0x00, 0x00, 0x00, 0x00]),
+                ("JARGB_V2_3", 4, [0x8B, 0x5C, 0xF6, 0x00]),
+            ],
+        );
+
+        let parsed = parse_controller_data(&mobo_bytes, 4).expect("parse mobo");
+        assert_eq!(parsed.zones.len(), 4);
+        assert_eq!(parsed.num_leds, 13);
+        let dev = parsed.clone().into_rgb_device(3);
+        assert_eq!(dev.zones[0].name, "JRGB1");
+        assert_eq!(dev.zones[0].current_hex.as_deref(), Some("EF4444"));
+        assert_eq!(dev.zones[1].name, "JARGB_V2_1");
+        assert_eq!(dev.zones[1].leds_count, 8);
+        assert_eq!(dev.zones[1].current_hex.as_deref(), Some("06B6D4"));
+        assert_eq!(dev.zones[2].leds_count, 0);
+        assert_eq!(dev.zones[2].current_hex, None);
+        assert_eq!(dev.zones[3].current_hex.as_deref(), Some("8B5CF6"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let mobo_for_server = mobo_bytes.clone();
+
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut received_packets: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+
+            let read_one = |s: &mut TcpStream| -> io::Result<(u32, u32, Vec<u8>)> {
+                let mut hdr = [0u8; HEADER_LEN];
+                s.read_exact(&mut hdr)?;
+                let dev = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let pid = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut body)?;
+                }
+                Ok((dev, pid, body))
+            };
+
+            let send_one = |s: &mut TcpStream, dev: u32, pid: u32, body: &[u8]| {
+                let mut hdr = [0u8; HEADER_LEN];
+                hdr[0..4].copy_from_slice(HEADER_MAGIC);
+                hdr[4..8].copy_from_slice(&dev.to_le_bytes());
+                hdr[8..12].copy_from_slice(&pid.to_le_bytes());
+                hdr[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                s.write_all(&hdr).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            while let Ok((dev, pid, body)) = read_one(&mut sock) {
+                received_packets.push((dev, pid, body));
+                match pid {
+                    PKT_REQUEST_PROTOCOL_VERSION => {
+                        send_one(&mut sock, 0, PKT_REQUEST_PROTOCOL_VERSION, &4u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_COUNT => {
+                        send_one(&mut sock, 0, PKT_REQUEST_CONTROLLER_COUNT, &1u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_DATA => {
+                        send_one(&mut sock, dev, PKT_REQUEST_CONTROLLER_DATA, &mobo_for_server);
+                    }
+                    _ => {}
+                }
+            }
+            received_packets
+        });
+
+        let mut client =
+            SdkClient::connect("127.0.0.1", port, Duration::from_secs(1)).expect("connect");
+        let ctrl = client.request_controller_data(0).unwrap();
+
+        // Update zone 0 (Red), zone 1 (Cyan), zone 2 (0 LEDs, skipped in batch), zone 3 (Off = black, NOT NativeOff!)
+        let mut mode_synced = false;
+        apply_zone_color(&mut client, 0, &ctrl, 0, 0xFF, 0x00, 0x00, true, false, false, &mut mode_synced).unwrap();
+        apply_zone_color(&mut client, 0, &ctrl, 1, 0x06, 0xB6, 0xD4, true, false, false, &mut mode_synced).unwrap();
+        apply_zone_color(&mut client, 0, &ctrl, 2, 0xFF, 0xFF, 0xFF, true, false, false, &mut mode_synced).unwrap();
+        apply_zone_color(&mut client, 0, &ctrl, 3, 0x00, 0x00, 0x00, false, false, false, &mut mode_synced).unwrap();
+        client.flush().unwrap();
+        drop(client);
+
+        let packets = server_thread.join().unwrap();
+        let mode_updates: Vec<_> = packets
+            .iter()
+            .filter(|(_, p, _)| *p == PKT_UPDATE_MODE)
+            .collect();
+        // Mode switches once from Off (0) -> Static (1)
+        assert_eq!(mode_updates.len(), 1);
+        assert_eq!(i32::from_le_bytes(mode_updates[0].2[4..8].try_into().unwrap()), 1);
+
+        let zone_updates: Vec<_> = packets
+            .iter()
+            .filter(|(_, p, _)| *p == PKT_UPDATE_ZONE_LEDS)
+            .collect();
+        // Zones 0, 1, 3 updated (zone 2 skipped because 0 LEDs)
+        assert_eq!(zone_updates.len(), 3);
+        assert_eq!(u32::from_le_bytes(zone_updates[0].2[4..8].try_into().unwrap()), 0);
+        assert_eq!(&zone_updates[0].2[10..14], &[0xFF, 0x00, 0x00, 0x00]);
+        assert_eq!(u32::from_le_bytes(zone_updates[1].2[4..8].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(zone_updates[1].2[8..10].try_into().unwrap()), 8);
+        assert_eq!(&zone_updates[1].2[10..14], &[0x06, 0xB6, 0xD4, 0x00]);
+        assert_eq!(u32::from_le_bytes(zone_updates[2].2[4..8].try_into().unwrap()), 3);
+        assert_eq!(u16::from_le_bytes(zone_updates[2].2[8..10].try_into().unwrap()), 4);
+        assert_eq!(&zone_updates[2].2[10..14], &[0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn encodes_resize_zone_and_auto_restores_zero_led_zones() {
+        use std::net::TcpListener;
+
+        let payload = encode_resize_zone_payload(2, 24);
+        assert_eq!(payload.len(), 8);
+        assert_eq!(i32::from_le_bytes(payload[0..4].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(payload[4..8].try_into().unwrap()), 24);
+
+        let before = encode_test_multizone_controller_v4(
+            "MSI PRO Z790-A MAX WIFI (MS-7E07)",
+            1,
+            &[make_mode(
+                "Static",
+                MODE_FLAG_HAS_PER_LED_COLOR,
+                MODE_COLORS_PER_LED,
+            )],
+            &[
+                ("JRGB1", 1, [0xEF, 0x44, 0x44, 0x00]),
+                ("JRAINBOW1", 0, [0x00, 0x00, 0x00, 0x00]),
+            ],
+        );
+        let after = encode_test_multizone_controller_v4(
+            "MSI PRO Z790-A MAX WIFI (MS-7E07)",
+            1,
+            &[make_mode(
+                "Static",
+                MODE_FLAG_HAS_PER_LED_COLOR,
+                MODE_COLORS_PER_LED,
+            )],
+            &[
+                ("JRGB1", 1, [0xEF, 0x44, 0x44, 0x00]),
+                ("JRAINBOW1", 16, [0x00, 0x00, 0x00, 0x00]),
+            ],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut resized = false;
+            let mut resize_packets: Vec<(u32, i32, i32)> = Vec::new();
+
+            let read_one = |s: &mut TcpStream| -> io::Result<(u32, u32, Vec<u8>)> {
+                let mut hdr = [0u8; HEADER_LEN];
+                s.read_exact(&mut hdr)?;
+                let dev = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let pid = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut body)?;
+                }
+                Ok((dev, pid, body))
+            };
+
+            let send_one = |s: &mut TcpStream, dev: u32, pid: u32, body: &[u8]| {
+                let mut hdr = [0u8; HEADER_LEN];
+                hdr[0..4].copy_from_slice(HEADER_MAGIC);
+                hdr[4..8].copy_from_slice(&dev.to_le_bytes());
+                hdr[8..12].copy_from_slice(&pid.to_le_bytes());
+                hdr[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                s.write_all(&hdr).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            while let Ok((dev, pid, body)) = read_one(&mut sock) {
+                match pid {
+                    PKT_REQUEST_PROTOCOL_VERSION => {
+                        send_one(&mut sock, 0, PKT_REQUEST_PROTOCOL_VERSION, &4u32.to_le_bytes());
+                    }
+                    PKT_RESIZE_ZONE => {
+                        let z = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                        let sz = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                        resize_packets.push((dev, z, sz));
+                        resized = true;
+                    }
+                    PKT_REQUEST_CONTROLLER_DATA => {
+                        let resp = if resized { &after } else { &before };
+                        send_one(&mut sock, dev, PKT_REQUEST_CONTROLLER_DATA, resp);
+                    }
+                    _ => {}
+                }
+            }
+            resize_packets
+        });
+
+        let mut client =
+            SdkClient::connect("127.0.0.1", port, Duration::from_secs(1)).expect("connect");
+        let ctrl = client.request_controller_data(3).unwrap();
+        assert_eq!(ctrl.zones[1].leds_count, 0);
+
+        let mut saved = BTreeMap::new();
+        saved.insert(
+            config::zone_size_key("MSI PRO Z790-A MAX WIFI (MS-7E07)", "JRAINBOW1"),
+            16,
+        );
+        let updated = maybe_restore_saved_zone_sizes(&mut client, 3, ctrl, &saved).unwrap();
+        assert_eq!(updated.zones[1].leds_count, 16);
+        drop(client);
+
+        let resize_packets = server_thread.join().unwrap();
+        assert_eq!(resize_packets, vec![(3, 1, 16)]);
     }
 
     #[test]
