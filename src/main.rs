@@ -37,4 +37,5 @@ fn main() {
     });
 
     ui::run_app(start_in_tray, rules, tray_rx, watcher_rx);
+    openrgb::shutdown();
 }

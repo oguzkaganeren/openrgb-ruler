@@ -169,6 +169,7 @@ pub fn run_app(
                                 );
                             }
                             TrayCmd::Quit => {
+                                openrgb::shutdown();
                                 cx.quit();
                             }
                         });

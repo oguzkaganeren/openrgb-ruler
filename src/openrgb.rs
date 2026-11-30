@@ -1,26 +1,1074 @@
-use std::process::Command;
+use std::env;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::{
     DeviceTarget, RgbAction, RgbDevice, format_rgb_hex, parse_hex_rgb, scale_rgb_brightness,
 };
 
-pub fn is_available() -> bool {
-    Command::new("openrgb")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 6742;
+const CLIENT_PROTOCOL_VERSION: u32 = 4;
+const CLIENT_NAME: &str = "OpenRGB Ruler";
+
+const HEADER_MAGIC: &[u8; 4] = b"ORGB";
+const HEADER_LEN: usize = 16;
+
+// OpenRGB SDK packet IDs
+const PKT_REQUEST_CONTROLLER_COUNT: u32 = 0;
+const PKT_REQUEST_CONTROLLER_DATA: u32 = 1;
+const PKT_REQUEST_PROTOCOL_VERSION: u32 = 40;
+const PKT_SET_CLIENT_NAME: u32 = 50;
+const PKT_DEVICE_LIST_UPDATED: u32 = 100;
+const PKT_REQUEST_PROFILE_LIST: u32 = 150;
+const PKT_REQUEST_LOAD_PROFILE: u32 = 152;
+const PKT_UPDATE_LEDS: u32 = 1050;
+const PKT_UPDATE_MODE: u32 = 1101;
+
+// OpenRGB mode flags & color modes
+const MODE_FLAG_HAS_BRIGHTNESS: u32 = 1 << 4;
+const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
+const MODE_FLAG_HAS_MODE_SPECIFIC_COLOR: u32 = 1 << 6;
+
+const MODE_COLORS_PER_LED: u32 = 1;
+const MODE_COLORS_MODE_SPECIFIC: u32 = 2;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const IO_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static BACKEND: OnceLock<Mutex<OpenRgbBackend>> = OnceLock::new();
+
+fn backend() -> &'static Mutex<OpenRgbBackend> {
+    BACKEND.get_or_init(|| Mutex::new(OpenRgbBackend::new()))
+}
+
+fn server_host_port() -> (String, u16) {
+    let host = env::var("OPENRGB_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let port = env::var("OPENRGB_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    (host, port)
+}
+
+fn is_local_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Fast check for `openrgb` binary in `PATH` without spawning a subprocess.
+fn has_openrgb_binary() -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join("openrgb");
+        if is_executable(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
         .unwrap_or(false)
 }
 
-pub fn execute_action(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
-    let mut cmd = Command::new("openrgb");
-    cmd.arg("--noautoconnect");
-    if let DeviceTarget::Specific { ids } = target {
-        for id in ids {
-            cmd.args(["--device", &id.to_string()]);
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+pub fn is_available() -> bool {
+    if let Ok(guard) = backend().try_lock() {
+        if guard.client.is_some() {
+            return true;
         }
     }
-    cmd.args(action_to_args(action));
+    if has_openrgb_binary() {
+        return true;
+    }
+    let (host, port) = server_host_port();
+    connect_tcp(&host, port, Duration::from_millis(80)).is_ok()
+}
+
+/// Shut down any managed `openrgb --server` child process started by OpenRGB Ruler.
+/// Does nothing if we connected to an external user-managed OpenRGB server.
+pub fn shutdown() {
+    if let Ok(mut guard) = backend().lock() {
+        guard.shutdown();
+    }
+}
+
+pub fn execute_action(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
+    execute_action_inner(action, target, false)
+}
+
+/// Same as [`execute_action`], but always re-sends `UPDATE_MODE` even if OpenRGB believes
+/// the controller is already in the target mode (useful right after system resume/sleep,
+/// when hardware controllers may have power-cycled back to their default effect).
+pub fn execute_action_sync_mode(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
+    execute_action_inner(action, target, true)
+}
+
+fn execute_action_inner(
+    action: &RgbAction,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    let mut guard = backend()
+        .lock()
+        .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+    match guard.execute_action_sdk(action, target, force_mode_update) {
+        Ok(()) => Ok(()),
+        Err(sdk_err) => {
+            if !has_openrgb_binary() {
+                return Err(sdk_err);
+            }
+            // Fallback to CLI only if SDK server could not be reached/started.
+            if sdk_err.starts_with("OpenRGB SDK unavailable") {
+                execute_action_cli(action, target)
+                    .map_err(|cli_err| format!("{cli_err} ({sdk_err})"))
+            } else {
+                Err(sdk_err)
+            }
+        }
+    }
+}
+
+/// Single-round-trip hardware discovery over the persistent OpenRGB SDK connection.
+pub fn refresh_hardware() -> (bool, Vec<RgbDevice>, Vec<String>, Option<String>) {
+    let mut guard = match backend().lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                false,
+                Vec::new(),
+                Vec::new(),
+                Some("OpenRGB backend lock poisoned".to_string()),
+            );
+        }
+    };
+
+    match guard.refresh_hardware_sdk() {
+        Ok((devices, profiles)) => (true, devices, profiles, None),
+        Err(sdk_err) => {
+            if !has_openrgb_binary() {
+                return (false, Vec::new(), Vec::new(), Some(sdk_err));
+            }
+            let (devices, dev_err) = match refresh_devices_cli() {
+                Ok(d) => (d, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            let (profiles, prof_err) = match refresh_profiles_cli() {
+                Ok(p) => (p, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            (true, devices, profiles, dev_err.or(prof_err))
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn refresh_devices() -> Result<Vec<RgbDevice>, String> {
+    let mut guard = backend()
+        .lock()
+        .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+    match guard.refresh_hardware_sdk() {
+        Ok((devices, _)) => Ok(devices),
+        Err(_) if has_openrgb_binary() => refresh_devices_cli(),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(dead_code)]
+pub fn refresh_profiles() -> Result<Vec<String>, String> {
+    let mut guard = backend()
+        .lock()
+        .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+    match guard.refresh_hardware_sdk() {
+        Ok((_, profiles)) => Ok(profiles),
+        Err(_) if has_openrgb_binary() => refresh_profiles_cli(),
+        Err(e) => Err(e),
+    }
+}
+
+// ── Persistent SDK Backend + Managed Server ──────────────────────────────────
+
+struct OpenRgbBackend {
+    client: Option<SdkClient>,
+    managed_server: Option<Child>,
+    initial_discovery_done: bool,
+}
+
+impl OpenRgbBackend {
+    fn new() -> Self {
+        Self {
+            client: None,
+            managed_server: None,
+            initial_discovery_done: false,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.client = None;
+        if let Some(mut child) = self.managed_server.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.initial_discovery_done = false;
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut SdkClient, String> {
+        if self.client.is_some() {
+            return Ok(self.client.as_mut().unwrap());
+        }
+
+        let (host, port) = server_host_port();
+
+        // 1. Try connecting to an already-running OpenRGB SDK server first (fast path, ~1ms).
+        if let Ok(client) = SdkClient::connect(&host, port, CONNECT_TIMEOUT) {
+            self.client = Some(client);
+            self.initial_discovery_done = true;
+            return Ok(self.client.as_mut().unwrap());
+        }
+
+        // 2. If targeting localhost and `openrgb` exists, spawn a managed headless SDK server.
+        if is_local_host(&host) && has_openrgb_binary() {
+            self.ensure_managed_server(&host, port)?;
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut last_err = String::from("timed out waiting for OpenRGB server");
+            while Instant::now() < deadline {
+                match SdkClient::connect(&host, port, CONNECT_TIMEOUT) {
+                    Ok(mut client) => {
+                        if !self.initial_discovery_done {
+                            wait_for_initial_devices(&mut client);
+                            self.initial_discovery_done = true;
+                        }
+                        self.client = Some(client);
+                        return Ok(self.client.as_mut().unwrap());
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if let Some(child) = self.managed_server.as_mut() {
+                            if let Ok(Some(status)) = child.try_wait() {
+                                self.managed_server = None;
+                                return Err(format!(
+                                    "OpenRGB SDK unavailable: managed server exited with {status}"
+                                ));
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                }
+            }
+            return Err(format!("OpenRGB SDK unavailable: {last_err}"));
+        }
+
+        Err(format!(
+            "OpenRGB SDK unavailable: could not connect to {host}:{port}"
+        ))
+    }
+
+    fn ensure_managed_server(&mut self, host: &str, port: u16) -> Result<(), String> {
+        if let Some(child) = self.managed_server.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return Ok(()), // Still running
+                _ => {
+                    self.managed_server = None;
+                }
+            }
+        }
+
+        let child = Command::new("openrgb")
+            .args([
+                "--server",
+                "--server-host",
+                host,
+                "--server-port",
+                &port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("OpenRGB SDK unavailable: failed to start openrgb --server: {e}"))?;
+
+        self.managed_server = Some(child);
+        self.initial_discovery_done = false;
+        Ok(())
+    }
+
+    fn with_reconnect<T, F>(&mut self, mut op: F) -> Result<T, String>
+    where
+        F: FnMut(&mut SdkClient) -> Result<T, SdkError>,
+    {
+        for attempt in 0..2 {
+            let client = self.ensure_connected()?;
+            match op(client) {
+                Ok(val) => return Ok(val),
+                Err(SdkError::Io(err)) if attempt == 0 => {
+                    // Drop dead socket (e.g. external OpenRGB closed) and reconnect once.
+                    self.client = None;
+                    let _ = err;
+                }
+                Err(SdkError::Io(err)) => {
+                    self.client = None;
+                    return Err(format!("OpenRGB SDK connection error: {err}"));
+                }
+                Err(SdkError::Logical(msg)) => return Err(msg),
+            }
+        }
+        Err("OpenRGB SDK request failed after reconnect".to_string())
+    }
+
+    fn refresh_hardware_sdk(&mut self) -> Result<(Vec<RgbDevice>, Vec<String>), String> {
+        self.with_reconnect(|client| {
+            let count = client.request_controller_count()?;
+            let mut devices = Vec::with_capacity(count as usize);
+            for id in 0..count {
+                let ctrl = client.request_controller_data(id)?;
+                devices.push(RgbDevice {
+                    id,
+                    name: ctrl.name,
+                });
+            }
+            let profiles = client.request_profile_list().unwrap_or_default();
+            Ok((devices, profiles))
+        })
+    }
+
+    fn execute_action_sdk(
+        &mut self,
+        action: &RgbAction,
+        target: &DeviceTarget,
+        force_mode_update: bool,
+    ) -> Result<(), String> {
+        // Validate hex color before touching the wire
+        let parsed_color = match action {
+            RgbAction::SetColor { hex, percent } => {
+                let (r, g, b) = parse_hex_rgb(hex)
+                    .ok_or_else(|| format!("Invalid hex color: {hex}"))?;
+                let rgb = if *percent >= 100 {
+                    (r, g, b)
+                } else {
+                    scale_rgb_brightness(r, g, b, *percent)
+                };
+                Some(rgb)
+            }
+            _ => None,
+        };
+
+        self.with_reconnect(|client| match action {
+            RgbAction::LoadProfile { name } => {
+                let requested = name.trim();
+                if requested.is_empty() {
+                    return Err(SdkError::Logical("Profile name cannot be empty".into()));
+                }
+                let stripped = requested.strip_suffix(".orp").unwrap_or(requested);
+                if client.protocol_version >= 2 {
+                    let profiles = client.request_profile_list()?;
+                    let resolved = profiles
+                        .iter()
+                        .find(|p| p.as_str() == requested || p.as_str() == stripped)
+                        .cloned();
+                    match resolved {
+                        Some(prof) => client.load_profile(&prof),
+                        None => Err(SdkError::Logical(format!(
+                            "OpenRGB profile \"{requested}\" not found"
+                        ))),
+                    }
+                } else {
+                    Err(SdkError::Logical(
+                        "OpenRGB server protocol < 2 does not support profiles".into(),
+                    ))
+                }
+            }
+            RgbAction::TurnOff => {
+                let ids = resolve_target_ids(client, target)?;
+                for id in ids {
+                    let ctrl = client.request_controller_data(id)?;
+                    apply_turn_off(client, id, &ctrl, force_mode_update)?;
+                }
+                client.flush()?;
+                Ok(())
+            }
+            RgbAction::SetColor { .. } => {
+                let (r, g, b) = parsed_color.expect("validated above");
+                let ids = resolve_target_ids(client, target)?;
+                for id in ids {
+                    let ctrl = client.request_controller_data(id)?;
+                    apply_set_color(client, id, &ctrl, r, g, b, force_mode_update)?;
+                }
+                client.flush()?;
+                Ok(())
+            }
+        })
+    }
+}
+
+impl Drop for OpenRgbBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Wait briefly after spawning a brand-new `openrgb --server` so hardware detection
+/// registers the RGB controllers before we return the initial device list or run an action.
+fn wait_for_initial_devices(client: &mut SdkClient) {
+    let start = Instant::now();
+    let max_wait_zero = Duration::from_secs(4);
+    let settle_window = Duration::from_millis(350);
+
+    let mut last_count = 0u32;
+    let mut last_change = Instant::now();
+
+    loop {
+        let count = match client.request_controller_count() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+
+        if count != last_count {
+            last_count = count;
+            last_change = Instant::now();
+        }
+
+        if count > 0 && last_change.elapsed() >= settle_window {
+            return;
+        }
+        if count == 0 && start.elapsed() >= max_wait_zero {
+            return;
+        }
+        if start.elapsed() >= Duration::from_secs(6) {
+            return;
+        }
+
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn resolve_target_ids(client: &mut SdkClient, target: &DeviceTarget) -> Result<Vec<u32>, SdkError> {
+    let count = client.request_controller_count()?;
+    match target {
+        DeviceTarget::All => Ok((0..count).collect()),
+        DeviceTarget::Specific { ids } => {
+            let mut valid = Vec::new();
+            for &id in ids {
+                if id < count && !valid.contains(&id) {
+                    valid.push(id);
+                }
+            }
+            if valid.is_empty() && !ids.is_empty() {
+                return Err(SdkError::Logical(format!(
+                    "Target device(s) {:?} not found (OpenRGB reports {count} device(s))",
+                    ids
+                )));
+            }
+            Ok(valid)
+        }
+    }
+}
+
+// ── Mode Selection & Application ─────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SdkMode {
+    name: String,
+    value: i32,
+    flags: u32,
+    speed_min: u32,
+    speed_max: u32,
+    brightness_min: u32,
+    brightness_max: u32,
+    colors_min: u32,
+    colors_max: u32,
+    speed: u32,
+    brightness: u32,
+    direction: u32,
+    color_mode: u32,
+    colors: Vec<[u8; 4]>,
+}
+
+#[derive(Clone, Debug)]
+struct SdkController {
+    name: String,
+    active_mode: i32,
+    modes: Vec<SdkMode>,
+    num_leds: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedMode {
+    NativeOff(usize),
+    Color(usize),
+}
+
+fn mode_supports_color(mode: &SdkMode) -> bool {
+    (mode.flags & (MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_MODE_SPECIFIC_COLOR)) != 0
+}
+
+fn select_mode_for_color(ctrl: &SdkController) -> Option<usize> {
+    let find_named = |target: &str| {
+        ctrl.modes
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(target) && mode_supports_color(m))
+    };
+
+    // Prefer Static (hardware-backed solid color) -> Direct (instant per-LED) -> Custom -> active -> any color-capable mode
+    if let Some(idx) = find_named("Static") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named("Direct") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named("Custom") {
+        return Some(idx);
+    }
+    if let Ok(active) = usize::try_from(ctrl.active_mode) {
+        if ctrl.modes.get(active).is_some_and(mode_supports_color) {
+            return Some(active);
+        }
+    }
+    if let Some(idx) = ctrl
+        .modes
+        .iter()
+        .position(|m| (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0)
+    {
+        return Some(idx);
+    }
+    ctrl.modes
+        .iter()
+        .position(|m| (m.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0)
+}
+
+fn select_mode_for_off(ctrl: &SdkController) -> Option<SelectedMode> {
+    if let Some(idx) = ctrl
+        .modes
+        .iter()
+        .position(|m| m.name.eq_ignore_ascii_case("Off"))
+    {
+        return Some(SelectedMode::NativeOff(idx));
+    }
+    select_mode_for_color(ctrl).map(SelectedMode::Color)
+}
+
+fn apply_turn_off(
+    client: &mut SdkClient,
+    device_id: u32,
+    ctrl: &SdkController,
+    force_mode_update: bool,
+) -> Result<(), SdkError> {
+    match select_mode_for_off(ctrl) {
+        Some(SelectedMode::NativeOff(idx)) => {
+            let mode = &ctrl.modes[idx];
+            client.update_mode(device_id, idx as i32, mode)?;
+            if (mode.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0 && ctrl.num_leds > 0 {
+                client.update_leds(device_id, ctrl.num_leds, [0, 0, 0, 0])?;
+            }
+            Ok(())
+        }
+        Some(SelectedMode::Color(idx)) => {
+            apply_color_with_mode(client, device_id, ctrl, idx, 0, 0, 0, false, force_mode_update)
+        }
+        None => {
+            if ctrl.num_leds > 0 {
+                client.update_leds(device_id, ctrl.num_leds, [0, 0, 0, 0])?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_set_color(
+    client: &mut SdkClient,
+    device_id: u32,
+    ctrl: &SdkController,
+    r: u8,
+    g: u8,
+    b: u8,
+    force_mode_update: bool,
+) -> Result<(), SdkError> {
+    match select_mode_for_color(ctrl) {
+        Some(idx) => {
+            apply_color_with_mode(client, device_id, ctrl, idx, r, g, b, true, force_mode_update)
+        }
+        None => {
+            if ctrl.num_leds > 0 {
+                client.update_leds(device_id, ctrl.num_leds, [r, g, b, 0])?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_color_with_mode(
+    client: &mut SdkClient,
+    device_id: u32,
+    ctrl: &SdkController,
+    mode_idx: usize,
+    r: u8,
+    g: u8,
+    b: u8,
+    ensure_nonzero_brightness: bool,
+    force_mode_update: bool,
+) -> Result<(), SdkError> {
+    let mut mode = ctrl.modes[mode_idx].clone();
+    let mut brightness_adjusted = false;
+
+    if ensure_nonzero_brightness
+        && (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0
+        && mode.brightness == 0
+        && mode.brightness_max > 0
+    {
+        mode.brightness = mode.brightness_max;
+        brightness_adjusted = true;
+    }
+
+    if (mode.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0 {
+        let need_mode_switch = force_mode_update
+            || ctrl.active_mode != mode_idx as i32
+            || mode.color_mode != MODE_COLORS_PER_LED
+            || brightness_adjusted;
+        if need_mode_switch {
+            mode.color_mode = MODE_COLORS_PER_LED;
+            client.update_mode(device_id, mode_idx as i32, &mode)?;
+        }
+        if ctrl.num_leds > 0 {
+            client.update_leds(device_id, ctrl.num_leds, [r, g, b, 0])?;
+        }
+        Ok(())
+    } else if (mode.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0 {
+        mode.color_mode = MODE_COLORS_MODE_SPECIFIC;
+        let mut color_count = mode.colors.len().max(mode.colors_min as usize).max(1);
+        if mode.colors_max > 0 {
+            color_count = color_count.min(mode.colors_max as usize);
+        }
+        mode.colors = vec![[r, g, b, 0]; color_count];
+        client.update_mode(device_id, mode_idx as i32, &mode)
+    } else {
+        if force_mode_update || ctrl.active_mode != mode_idx as i32 {
+            client.update_mode(device_id, mode_idx as i32, &mode)?;
+        }
+        if ctrl.num_leds > 0 {
+            client.update_leds(device_id, ctrl.num_leds, [r, g, b, 0])?;
+        }
+        Ok(())
+    }
+}
+
+// ── OpenRGB Binary TCP Protocol Client ───────────────────────────────────────
+
+#[derive(Debug)]
+enum SdkError {
+    Io(io::Error),
+    Logical(String),
+}
+
+impl From<io::Error> for SdkError {
+    fn from(e: io::Error) -> Self {
+        SdkError::Io(e)
+    }
+}
+
+struct SdkClient {
+    stream: TcpStream,
+    protocol_version: u32,
+}
+
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(IO_READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IO_WRITE_TIMEOUT));
+                return Ok(stream);
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+impl SdkClient {
+    fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self, String> {
+        let stream = connect_tcp(host, port, timeout)
+            .map_err(|e| format!("TCP connect {host}:{port} failed: {e}"))?;
+
+        let mut client = Self {
+            stream,
+            protocol_version: 0,
+        };
+
+        // Negotiate SDK protocol version
+        client
+            .send_packet(0, PKT_REQUEST_PROTOCOL_VERSION, &CLIENT_PROTOCOL_VERSION.to_le_bytes())
+            .map_err(|e| format!("protocol version send failed: {e}"))?;
+        let payload = client
+            .recv_packet(PKT_REQUEST_PROTOCOL_VERSION)
+            .map_err(|e| format!("protocol version recv failed: {e}"))?;
+        if payload.len() < 4 {
+            return Err("invalid protocol version response from OpenRGB server".into());
+        }
+        let server_ver = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        client.protocol_version = server_ver.min(CLIENT_PROTOCOL_VERSION);
+
+        // Identify client name (fire-and-forget)
+        let mut name_bytes = CLIENT_NAME.as_bytes().to_vec();
+        name_bytes.push(0);
+        client
+            .send_packet(0, PKT_SET_CLIENT_NAME, &name_bytes)
+            .map_err(|e| format!("set client name failed: {e}"))?;
+
+        Ok(client)
+    }
+
+    fn send_packet(&mut self, device_idx: u32, packet_id: u32, payload: &[u8]) -> io::Result<()> {
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..4].copy_from_slice(HEADER_MAGIC);
+        hdr[4..8].copy_from_slice(&device_idx.to_le_bytes());
+        hdr[8..12].copy_from_slice(&packet_id.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        self.stream.write_all(&hdr)?;
+        if !payload.is_empty() {
+            self.stream.write_all(payload)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+
+    fn recv_packet(&mut self, expected_id: u32) -> io::Result<Vec<u8>> {
+        loop {
+            let mut hdr = [0u8; HEADER_LEN];
+            self.stream.read_exact(&mut hdr)?;
+            if &hdr[0..4] != HEADER_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid OpenRGB packet magic",
+                ));
+            }
+            let pkt_id = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let data_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+            let mut payload = vec![0u8; data_len];
+            if data_len > 0 {
+                self.stream.read_exact(&mut payload)?;
+            }
+            // Server pushes unsolicited DEVICE_LIST_UPDATED (100) notifications; skip them.
+            if pkt_id == PKT_DEVICE_LIST_UPDATED {
+                continue;
+            }
+            if pkt_id != expected_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected OpenRGB packet id {pkt_id} (expected {expected_id})"),
+                ));
+            }
+            return Ok(payload);
+        }
+    }
+
+    fn request_controller_count(&mut self) -> Result<u32, SdkError> {
+        self.send_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &[])?;
+        self.flush()?;
+        let payload = self.recv_packet(PKT_REQUEST_CONTROLLER_COUNT)?;
+        if payload.len() < 4 {
+            return Err(SdkError::Logical("truncated controller count response".into()));
+        }
+        Ok(u32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ]))
+    }
+
+    fn request_controller_data(&mut self, device_idx: u32) -> Result<SdkController, SdkError> {
+        let req = if self.protocol_version >= 1 {
+            self.protocol_version.to_le_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        self.send_packet(device_idx, PKT_REQUEST_CONTROLLER_DATA, &req)?;
+        self.flush()?;
+        let payload = self.recv_packet(PKT_REQUEST_CONTROLLER_DATA)?;
+        parse_controller_data(&payload, self.protocol_version)
+            .map_err(|e| SdkError::Logical(format!("Failed to parse controller #{device_idx}: {e}")))
+    }
+
+    fn request_profile_list(&mut self) -> Result<Vec<String>, SdkError> {
+        if self.protocol_version < 2 {
+            return Ok(Vec::new());
+        }
+        self.send_packet(0, PKT_REQUEST_PROFILE_LIST, &[])?;
+        self.flush()?;
+        let payload = self.recv_packet(PKT_REQUEST_PROFILE_LIST)?;
+        parse_profile_list_packet(&payload)
+            .map_err(|e| SdkError::Logical(format!("Failed to parse profile list: {e}")))
+    }
+
+    fn load_profile(&mut self, name: &str) -> Result<(), SdkError> {
+        let mut payload = name.as_bytes().to_vec();
+        payload.push(0);
+        self.send_packet(0, PKT_REQUEST_LOAD_PROFILE, &payload)?;
+        self.flush()?;
+        Ok(())
+    }
+
+    fn update_mode(&mut self, device_idx: u32, mode_idx: i32, mode: &SdkMode) -> Result<(), SdkError> {
+        let payload = encode_update_mode_payload(mode_idx, mode, self.protocol_version);
+        self.send_packet(device_idx, PKT_UPDATE_MODE, &payload)?;
+        Ok(())
+    }
+
+    fn update_leds(&mut self, device_idx: u32, num_leds: usize, color: [u8; 4]) -> Result<(), SdkError> {
+        let payload = encode_update_leds_payload(num_leds, color);
+        self.send_packet(device_idx, PKT_UPDATE_LEDS, &payload)?;
+        Ok(())
+    }
+}
+
+// ── Binary Serialization / Deserialization Helpers ───────────────────────────
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "offset overflow".to_string())?;
+        if end > self.buf.len() {
+            return Err(format!(
+                "unexpected EOF at {} (need {len}, len {})",
+                self.pos,
+                self.buf.len()
+            ));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_string(&mut self) -> Result<String, String> {
+        let len = self.read_u16()? as usize;
+        let raw = self.read_bytes(len)?;
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        Ok(String::from_utf8_lossy(trimmed).into_owned())
+    }
+}
+
+fn parse_controller_data(buf: &[u8], protocol_ver: u32) -> Result<SdkController, String> {
+    let mut c = Cursor::new(buf);
+    let _data_size = c.read_u32()?;
+    let _device_type = c.read_i32()?;
+    let name = c.read_string()?;
+    if protocol_ver >= 1 {
+        let _vendor = c.read_string()?;
+    }
+    let _description = c.read_string()?;
+    let _version = c.read_string()?;
+    let _serial = c.read_string()?;
+    let _location = c.read_string()?;
+
+    let num_modes = c.read_u16()? as usize;
+    let active_mode = c.read_i32()?;
+
+    let mut modes = Vec::with_capacity(num_modes);
+    for _ in 0..num_modes {
+        let m_name = c.read_string()?;
+        let value = c.read_i32()?;
+        let flags = c.read_u32()?;
+        let speed_min = c.read_u32()?;
+        let speed_max = c.read_u32()?;
+        let (brightness_min, brightness_max) = if protocol_ver >= 3 {
+            (c.read_u32()?, c.read_u32()?)
+        } else {
+            (0, 0)
+        };
+        let colors_min = c.read_u32()?;
+        let colors_max = c.read_u32()?;
+        let speed = c.read_u32()?;
+        let brightness = if protocol_ver >= 3 { c.read_u32()? } else { 0 };
+        let direction = c.read_u32()?;
+        let color_mode = c.read_u32()?;
+        let num_colors = c.read_u16()? as usize;
+        let mut colors = Vec::with_capacity(num_colors);
+        for _ in 0..num_colors {
+            let rgba = c.read_bytes(4)?;
+            colors.push([rgba[0], rgba[1], rgba[2], rgba[3]]);
+        }
+        modes.push(SdkMode {
+            name: m_name,
+            value,
+            flags,
+            speed_min,
+            speed_max,
+            brightness_min,
+            brightness_max,
+            colors_min,
+            colors_max,
+            speed,
+            brightness,
+            direction,
+            color_mode,
+            colors,
+        });
+    }
+
+    let num_zones = c.read_u16()? as usize;
+    for _ in 0..num_zones {
+        let _z_name = c.read_string()?;
+        let _z_type = c.read_i32()?;
+        let _leds_min = c.read_u32()?;
+        let _leds_max = c.read_u32()?;
+        let _leds_count = c.read_u32()?;
+        let matrix_len = c.read_u16()? as usize;
+        let _matrix = c.read_bytes(matrix_len)?;
+        if protocol_ver >= 4 {
+            let num_segments = c.read_u16()? as usize;
+            for _ in 0..num_segments {
+                let _s_name = c.read_string()?;
+                let _s_type = c.read_i32()?;
+                let _start_idx = c.read_u32()?;
+                let _s_leds = c.read_u32()?;
+            }
+        }
+    }
+
+    let num_leds = c.read_u16()? as usize;
+
+    Ok(SdkController {
+        name,
+        active_mode,
+        modes,
+        num_leds,
+    })
+}
+
+fn parse_profile_list_packet(buf: &[u8]) -> Result<Vec<String>, String> {
+    let mut c = Cursor::new(buf);
+    let _data_size = c.read_u32()?;
+    let count = c.read_u16()? as usize;
+    let mut profiles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = c.read_string()?;
+        if !name.is_empty() {
+            profiles.push(name);
+        }
+    }
+    Ok(profiles)
+}
+
+fn encode_update_mode_payload(mode_idx: i32, mode: &SdkMode, protocol_ver: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + mode.name.len() + mode.colors.len() * 4);
+    out.extend_from_slice(&0u32.to_le_bytes()); // data_size placeholder
+    out.extend_from_slice(&mode_idx.to_le_bytes());
+
+    let name_bytes = mode.name.as_bytes();
+    let name_len = (name_bytes.len() + 1) as u16;
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(name_bytes);
+    out.push(0);
+
+    out.extend_from_slice(&mode.value.to_le_bytes());
+    out.extend_from_slice(&mode.flags.to_le_bytes());
+    out.extend_from_slice(&mode.speed_min.to_le_bytes());
+    out.extend_from_slice(&mode.speed_max.to_le_bytes());
+    if protocol_ver >= 3 {
+        out.extend_from_slice(&mode.brightness_min.to_le_bytes());
+        out.extend_from_slice(&mode.brightness_max.to_le_bytes());
+    }
+    out.extend_from_slice(&mode.colors_min.to_le_bytes());
+    out.extend_from_slice(&mode.colors_max.to_le_bytes());
+    out.extend_from_slice(&mode.speed.to_le_bytes());
+    if protocol_ver >= 3 {
+        out.extend_from_slice(&mode.brightness.to_le_bytes());
+    }
+    out.extend_from_slice(&mode.direction.to_le_bytes());
+    out.extend_from_slice(&mode.color_mode.to_le_bytes());
+    out.extend_from_slice(&(mode.colors.len() as u16).to_le_bytes());
+    for color in &mode.colors {
+        out.extend_from_slice(color);
+    }
+
+    let total_len = out.len() as u32;
+    out[0..4].copy_from_slice(&total_len.to_le_bytes());
+    out
+}
+
+fn encode_update_leds_payload(num_leds: usize, color: [u8; 4]) -> Vec<u8> {
+    let count = num_leds.min(u16::MAX as usize);
+    let total_len = (4 + 2 + count * 4) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for _ in 0..count {
+        out.extend_from_slice(&color);
+    }
+    out
+}
+
+// ── CLI Fallback (only used if SDK server is completely unavailable) ─────────
+
+fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
+    let mut cmd = Command::new("openrgb");
+    cmd.arg("--noautoconnect");
+    let args = action_to_args(action);
+    match target {
+        DeviceTarget::All => {
+            cmd.args(&args);
+        }
+        DeviceTarget::Specific { ids } => {
+            if matches!(action, RgbAction::LoadProfile { .. }) || ids.is_empty() {
+                cmd.args(&args);
+            } else {
+                for id in ids {
+                    cmd.args(["--device", &id.to_string()]);
+                    cmd.args(&args);
+                }
+            }
+        }
+    }
     let output = cmd
         .output()
         .map_err(|e| format!("Failed to run openrgb: {e}"))?;
@@ -40,9 +1088,7 @@ pub fn execute_action(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
     }
 }
 
-/// Parse `openrgb --noautoconnect --list-devices` output.
-/// Lines like `0: Corsair K70 RGB` are extracted.
-pub fn refresh_devices() -> Result<Vec<RgbDevice>, String> {
+fn refresh_devices_cli() -> Result<Vec<RgbDevice>, String> {
     let output = Command::new("openrgb")
         .args(["--noautoconnect", "--list-devices"])
         .output()
@@ -57,7 +1103,7 @@ pub fn refresh_devices() -> Result<Vec<RgbDevice>, String> {
     Ok(parse_devices_output(&stdout))
 }
 
-pub fn refresh_profiles() -> Result<Vec<String>, String> {
+fn refresh_profiles_cli() -> Result<Vec<String>, String> {
     let output = Command::new("openrgb")
         .args(["--noautoconnect", "--list-profiles"])
         .output()
@@ -126,6 +1172,25 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn make_mode(name: &str, flags: u32, color_mode: u32) -> SdkMode {
+        SdkMode {
+            name: name.to_string(),
+            value: 0,
+            flags,
+            speed_min: 0,
+            speed_max: 0,
+            brightness_min: 0,
+            brightness_max: 100,
+            colors_min: 0,
+            colors_max: 0,
+            speed: 0,
+            brightness: 100,
+            direction: 0,
+            color_mode,
+            colors: Vec::new(),
+        }
+    }
+
     #[test]
     fn action_to_args_scales_brightness_safely() {
         let args = action_to_args(&RgbAction::SetColor {
@@ -142,7 +1207,6 @@ mod tests {
         });
         assert_eq!(args_profile, vec!["-p", "Gaming"]);
 
-        // Malformed short hex must never panic
         let args_short = action_to_args(&RgbAction::SetColor {
             hex: "abc".into(),
             percent: 50,
@@ -168,5 +1232,281 @@ Attempting to connect to local OpenRGB server.
         let prof_out = "Gaming\n\nNightMode\n  Work  \n";
         let profiles = parse_profiles_output(prof_out);
         assert_eq!(profiles, vec!["Gaming", "NightMode", "Work"]);
+    }
+
+    #[test]
+    fn selects_modes_across_real_controller_types() {
+        // Corsair RAM: Direct + Custom (no Static, no Off)
+        let corsair = SdkController {
+            name: "Corsair Vengeance RGB DDR5".into(),
+            active_mode: 0,
+            modes: vec![
+                make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+                make_mode("Custom", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+            ],
+            num_leds: 10,
+        };
+        assert_eq!(select_mode_for_color(&corsair), Some(0));
+        assert_eq!(select_mode_for_off(&corsair), Some(SelectedMode::Color(0)));
+
+        // Palit GPU: Off + Direct (no Static)
+        let palit = SdkController {
+            name: "Palit RTX 5070 Ti".into(),
+            active_mode: 0,
+            modes: vec![
+                make_mode("Off", 0, 0),
+                make_mode(
+                    "Direct",
+                    MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS,
+                    MODE_COLORS_PER_LED,
+                ),
+            ],
+            num_leds: 1,
+        };
+        assert_eq!(select_mode_for_color(&palit), Some(1));
+        assert_eq!(
+            select_mode_for_off(&palit),
+            Some(SelectedMode::NativeOff(0))
+        );
+
+        // MSI Motherboard: Direct + Static (no Off)
+        let msi = SdkController {
+            name: "MSI PRO Z790-A".into(),
+            active_mode: 1,
+            modes: vec![
+                make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+                make_mode(
+                    "Static",
+                    MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS,
+                    MODE_COLORS_PER_LED,
+                ),
+            ],
+            num_leds: 1,
+        };
+        assert_eq!(select_mode_for_color(&msi), Some(1));
+        assert_eq!(select_mode_for_off(&msi), Some(SelectedMode::Color(1)));
+    }
+
+    #[test]
+    fn encodes_update_leds_and_mode_payloads_with_exact_lengths() {
+        let leds = encode_update_leds_payload(3, [0xEF, 0x44, 0x44, 0x00]);
+        assert_eq!(leds.len(), 4 + 2 + 12);
+        assert_eq!(u32::from_le_bytes(leds[0..4].try_into().unwrap()), 18);
+        assert_eq!(u16::from_le_bytes(leds[4..6].try_into().unwrap()), 3);
+        assert_eq!(&leds[6..10], &[0xEF, 0x44, 0x44, 0x00]);
+
+        let mode = make_mode("Static", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED);
+        let mode_payload = encode_update_mode_payload(1, &mode, 4);
+        let declared = u32::from_le_bytes(mode_payload[0..4].try_into().unwrap()) as usize;
+        assert_eq!(declared, mode_payload.len());
+        assert_eq!(i32::from_le_bytes(mode_payload[4..8].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn parses_profile_list_binary_packet() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        pkt.extend_from_slice(&2u16.to_le_bytes());
+        for name in ["Gaming", "Night"] {
+            let len = (name.len() + 1) as u16;
+            pkt.extend_from_slice(&len.to_le_bytes());
+            pkt.extend_from_slice(name.as_bytes());
+            pkt.push(0);
+        }
+        let len = pkt.len() as u32;
+        pkt[0..4].copy_from_slice(&len.to_le_bytes());
+
+        let parsed = parse_profile_list_packet(&pkt).expect("parse profiles");
+        assert_eq!(parsed, vec!["Gaming", "Night"]);
+    }
+
+    fn encode_test_string(out: &mut Vec<u8>, s: &str) {
+        let len = (s.len() + 1) as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+
+    fn encode_test_controller_v4(
+        name: &str,
+        active_mode: i32,
+        modes: &[SdkMode],
+        num_leds: u16,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u32.to_le_bytes()); // data_size
+        out.extend_from_slice(&0i32.to_le_bytes()); // device_type
+        encode_test_string(&mut out, name);
+        encode_test_string(&mut out, "Vendor");
+        encode_test_string(&mut out, "Desc");
+        encode_test_string(&mut out, "1.0");
+        encode_test_string(&mut out, "SN");
+        encode_test_string(&mut out, "I2C");
+        out.extend_from_slice(&(modes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&active_mode.to_le_bytes());
+        for m in modes {
+            encode_test_string(&mut out, &m.name);
+            out.extend_from_slice(&m.value.to_le_bytes());
+            out.extend_from_slice(&m.flags.to_le_bytes());
+            out.extend_from_slice(&m.speed_min.to_le_bytes());
+            out.extend_from_slice(&m.speed_max.to_le_bytes());
+            out.extend_from_slice(&m.brightness_min.to_le_bytes());
+            out.extend_from_slice(&m.brightness_max.to_le_bytes());
+            out.extend_from_slice(&m.colors_min.to_le_bytes());
+            out.extend_from_slice(&m.colors_max.to_le_bytes());
+            out.extend_from_slice(&m.speed.to_le_bytes());
+            out.extend_from_slice(&m.brightness.to_le_bytes());
+            out.extend_from_slice(&m.direction.to_le_bytes());
+            out.extend_from_slice(&m.color_mode.to_le_bytes());
+            out.extend_from_slice(&(m.colors.len() as u16).to_le_bytes());
+            for c in &m.colors {
+                out.extend_from_slice(c);
+            }
+        }
+        // 1 zone with 1 v4 segment
+        out.extend_from_slice(&1u16.to_le_bytes());
+        encode_test_string(&mut out, "Main");
+        out.extend_from_slice(&0i32.to_le_bytes()); // zone_type
+        out.extend_from_slice(&(num_leds as u32).to_le_bytes());
+        out.extend_from_slice(&(num_leds as u32).to_le_bytes());
+        out.extend_from_slice(&(num_leds as u32).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // matrix_len
+        out.extend_from_slice(&1u16.to_le_bytes()); // num_segments (v4)
+        encode_test_string(&mut out, "Seg0");
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(num_leds as u32).to_le_bytes());
+        // num_leds
+        out.extend_from_slice(&num_leds.to_le_bytes());
+        let len = out.len() as u32;
+        out[0..4].copy_from_slice(&len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn sdk_client_roundtrip_and_unsolicited_update_handling() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut received_packets: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+
+            let read_one = |s: &mut TcpStream| -> io::Result<(u32, u32, Vec<u8>)> {
+                let mut hdr = [0u8; HEADER_LEN];
+                s.read_exact(&mut hdr)?;
+                assert_eq!(&hdr[0..4], HEADER_MAGIC);
+                let dev = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let pid = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut body)?;
+                }
+                Ok((dev, pid, body))
+            };
+
+            let send_one = |s: &mut TcpStream, dev: u32, pid: u32, body: &[u8]| {
+                let mut hdr = [0u8; HEADER_LEN];
+                hdr[0..4].copy_from_slice(HEADER_MAGIC);
+                hdr[4..8].copy_from_slice(&dev.to_le_bytes());
+                hdr[8..12].copy_from_slice(&pid.to_le_bytes());
+                hdr[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                s.write_all(&hdr).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            let ctrl0 = encode_test_controller_v4(
+                "Mock RAM",
+                0,
+                &[make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED)],
+                4,
+            );
+            let ctrl1 = encode_test_controller_v4(
+                "Mock GPU",
+                0,
+                &[
+                    make_mode("Off", 0, 0),
+                    make_mode(
+                        "Direct",
+                        MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS,
+                        MODE_COLORS_PER_LED,
+                    ),
+                ],
+                1,
+            );
+
+            while let Ok((dev, pid, body)) = read_one(&mut sock) {
+                received_packets.push((dev, pid, body));
+                match pid {
+                    PKT_REQUEST_PROTOCOL_VERSION => {
+                        send_one(&mut sock, 0, PKT_REQUEST_PROTOCOL_VERSION, &6u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_COUNT => {
+                        // Inject an unsolicited DEVICE_LIST_UPDATED before replying!
+                        send_one(&mut sock, 0, PKT_DEVICE_LIST_UPDATED, &[]);
+                        send_one(&mut sock, 0, PKT_REQUEST_CONTROLLER_COUNT, &2u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_DATA => {
+                        let resp = if dev == 0 { &ctrl0 } else { &ctrl1 };
+                        send_one(&mut sock, dev, PKT_REQUEST_CONTROLLER_DATA, resp);
+                    }
+                    _ => {}
+                }
+            }
+            received_packets
+        });
+
+        let mut client =
+            SdkClient::connect("127.0.0.1", port, Duration::from_secs(1)).expect("connect");
+        assert_eq!(client.protocol_version, 4);
+        assert_eq!(client.request_controller_count().unwrap(), 2);
+
+        // TurnOff device 0 (Direct-only, already in Direct) -> skips UPDATE_MODE, sends UPDATE_LEDS black
+        let c0 = client.request_controller_data(0).unwrap();
+        assert_eq!(c0.name, "Mock RAM");
+        assert_eq!(c0.num_leds, 4);
+        apply_turn_off(&mut client, 0, &c0, false).unwrap();
+
+        // SetColor device 1 (currently Off -> must switch to Direct mode 1 then UPDATE_LEDS)
+        let c1 = client.request_controller_data(1).unwrap();
+        assert_eq!(c1.name, "Mock GPU");
+        apply_set_color(&mut client, 1, &c1, 0xEF, 0x44, 0x44, false).unwrap();
+        client.flush().unwrap();
+        drop(client);
+
+        let packets = server_thread.join().unwrap();
+        let ops: Vec<(u32, u32)> = packets.iter().map(|(d, p, _)| (*d, *p)).collect();
+        // Device 0 TurnOff should NOT emit UPDATE_MODE (already Direct), only UPDATE_LEDS
+        assert!(!ops.contains(&(0, PKT_UPDATE_MODE)));
+        assert!(ops.contains(&(0, PKT_UPDATE_LEDS)));
+        // Device 1 SetColor should emit UPDATE_MODE (Off -> Direct) AND UPDATE_LEDS
+        let idx_mode = ops.iter().position(|x| *x == (1, PKT_UPDATE_MODE)).unwrap();
+        let idx_leds = ops.iter().position(|x| *x == (1, PKT_UPDATE_LEDS)).unwrap();
+        assert!(idx_mode < idx_leds);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_openrgb_managed_server_lifecycle_and_latency() {
+        let t0 = Instant::now();
+        let (avail1, devs1, profs1, err1) = refresh_hardware();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("Cold start (auto-spawn + discover): {cold_ms:.2} ms, avail={avail1}, devs={}, profs={}, err={err1:?}", devs1.len(), profs1.len());
+        assert!(avail1);
+        assert!(err1.is_none());
+
+        let t1 = Instant::now();
+        let (avail2, devs2, _profs2, err2) = refresh_hardware();
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!("Warm persistent SDK query: {warm_ms:.2} ms, devs={:?}", devs2);
+        assert!(avail2);
+        assert!(err2.is_none());
+        assert_eq!(devs1, devs2);
+        assert!(warm_ms < 100.0, "expected warm SDK query < 100ms, got {warm_ms:.2}ms");
+
+        shutdown();
     }
 }

@@ -1,11 +1,48 @@
 use chrono::{Datelike, Local, Timelike};
 use futures_util::StreamExt;
-use std::collections::HashSet;
-use std::sync::{Arc, RwLock, mpsc};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::time::Instant;
 use tokio::time::{Duration, interval};
 
 use crate::model::{Rule, Trigger};
 use crate::openrgb;
+
+const TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
+
+static RECENT_TRIGGERS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn should_dedup(event: &Trigger) -> bool {
+    matches!(
+        event,
+        Trigger::SystemLock
+            | Trigger::SystemUnlock
+            | Trigger::SessionActive
+            | Trigger::Suspend
+            | Trigger::Resume
+    )
+}
+
+/// Returns `true` if this event should be suppressed because an identical event
+/// was already processed within `TRIGGER_DEDUP_WINDOW` (e.g. when both
+/// `org.freedesktop.ScreenSaver` and `login1` emit Lock simultaneously).
+fn is_duplicate_trigger(event: &Trigger, now: Instant) -> bool {
+    if !should_dedup(event) {
+        return false;
+    }
+    let map = RECENT_TRIGGERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let key = event.label();
+    if let Some(&last) = guard.get(&key) {
+        if now.saturating_duration_since(last) < TRIGGER_DEDUP_WINDOW {
+            return true;
+        }
+    }
+    guard.insert(key, now);
+    false
+}
 
 #[derive(Debug, Clone)]
 pub enum WatcherEvent {
@@ -105,32 +142,54 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 
 // ── Rule evaluator ────────────────────────────────────────────────────────────
 
-fn evaluate_trigger(
+async fn evaluate_trigger(
     event: &Trigger,
     rules: &RwLock<Vec<Rule>>,
     event_tx: &mpsc::Sender<WatcherEvent>,
 ) {
+    if is_duplicate_trigger(event, Instant::now()) {
+        return;
+    }
+
     let matched = {
         let Ok(guard) = rules.read() else { return };
         guard
             .iter()
             .find(|r| r.enabled && r.triggers.iter().any(|t| triggers_match(t, event)))
             .map(|r| (r.action.clone(), r.device_target.clone(), r.name.clone()))
-    }; // lock released before the (potentially slow) openrgb call
+    }; // lock released before the openrgb call
 
     if let Some((action, target, name)) = matched {
-        let error = match openrgb::execute_action(&action, &target) {
-            Ok(()) => None,
-            Err(e) => {
+        let action_label = action.summary();
+        let trigger_label = event.label();
+        let force_mode = matches!(event, Trigger::Resume);
+
+        let res = tokio::task::spawn_blocking(move || {
+            if force_mode {
+                openrgb::execute_action_sync_mode(&action, &target)
+            } else {
+                openrgb::execute_action(&action, &target)
+            }
+        })
+        .await;
+
+        let error = match res {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => {
                 eprintln!("[watcher] openrgb action failed: {e}");
                 Some(e)
+            }
+            Err(e) => {
+                let msg = format!("OpenRGB worker panicked: {e}");
+                eprintln!("[watcher] {msg}");
+                Some(msg)
             }
         };
         let timestamp = Local::now().format("%H:%M:%S").to_string();
         let _ = event_tx.send(WatcherEvent::RuleFired {
             rule_name: name,
-            trigger_label: event.label(),
-            action_label: action.summary(),
+            trigger_label,
+            action_label,
             timestamp,
             error,
         });
@@ -187,7 +246,7 @@ async fn screensaver_watcher(
         } else {
             Trigger::SessionActive
         };
-        evaluate_trigger(&trigger, &rules, &event_tx);
+        evaluate_trigger(&trigger, &rules, &event_tx).await;
     }
 
     Ok(())
@@ -269,15 +328,15 @@ async fn login1_watcher(
     loop {
         tokio::select! {
             Some(_) = lock_stream.next() => {
-                evaluate_trigger(&Trigger::SystemLock, &rules, &event_tx);
+                evaluate_trigger(&Trigger::SystemLock, &rules, &event_tx).await;
             }
             Some(_) = unlock_stream.next() => {
-                evaluate_trigger(&Trigger::SystemUnlock, &rules, &event_tx);
+                evaluate_trigger(&Trigger::SystemUnlock, &rules, &event_tx).await;
             }
             Some(change) = locked_hint_stream.next() => {
                 if let Ok(locked) = change.get().await {
                     let trigger = if locked { Trigger::SystemLock } else { Trigger::SystemUnlock };
-                    evaluate_trigger(&trigger, &rules, &event_tx);
+                    evaluate_trigger(&trigger, &rules, &event_tx).await;
                 }
             }
             else => break,
@@ -304,7 +363,7 @@ async fn sleep_watcher(
         } else {
             Trigger::Resume
         };
-        evaluate_trigger(&trigger, &rules, &event_tx);
+        evaluate_trigger(&trigger, &rules, &event_tx).await;
     }
 
     Ok(())
@@ -363,7 +422,7 @@ async fn idle_watcher(
             let event_tx = event_tx.clone();
             pending.push(tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
-                evaluate_trigger(&Trigger::SessionIdle { seconds: secs }, &rules, &event_tx);
+                evaluate_trigger(&Trigger::SessionIdle { seconds: secs }, &rules, &event_tx).await;
             }));
         }
     }
@@ -371,16 +430,15 @@ async fn idle_watcher(
     Ok(())
 }
 
-// ── Process watcher (poll /proc every 2 s) ────────────────────────────────────
+// ── Process watcher (poll /proc every 1 s when process rules are active) ──────
 
 async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
-    let mut prev = get_running_processes();
-    let mut ticker = interval(Duration::from_secs(2));
+    let mut prev: Option<HashSet<String>> = None;
+    let mut ticker = interval(Duration::from_secs(1));
     ticker.tick().await;
 
     loop {
         ticker.tick().await;
-        let current = get_running_processes();
 
         let watched: HashSet<String> = {
             let Ok(guard) = rules.read() else { continue };
@@ -397,39 +455,52 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<W
                 .collect()
         };
 
-        for name in current.difference(&prev) {
-            if watched.contains(name) {
-                evaluate_trigger(
-                    &Trigger::ProcessStart {
-                        process_name: name.clone(),
-                    },
-                    &rules,
-                    &event_tx,
-                );
+        if watched.is_empty() {
+            prev = None;
+            continue;
+        }
+
+        let current = tokio::task::spawn_blocking(get_running_processes)
+            .await
+            .unwrap_or_default();
+
+        if let Some(ref previous) = prev {
+            for name in current.difference(previous) {
+                if watched.contains(name) {
+                    evaluate_trigger(
+                        &Trigger::ProcessStart {
+                            process_name: name.clone(),
+                        },
+                        &rules,
+                        &event_tx,
+                    )
+                    .await;
+                }
+            }
+
+            for name in previous.difference(&current) {
+                if watched.contains(name) {
+                    evaluate_trigger(
+                        &Trigger::ProcessStop {
+                            process_name: name.clone(),
+                        },
+                        &rules,
+                        &event_tx,
+                    )
+                    .await;
+                }
             }
         }
 
-        for name in prev.difference(&current) {
-            if watched.contains(name) {
-                evaluate_trigger(
-                    &Trigger::ProcessStop {
-                        process_name: name.clone(),
-                    },
-                    &rules,
-                    &event_tx,
-                );
-            }
-        }
-
-        prev = current;
+        prev = Some(current);
     }
 }
 
-// ── Time-of-day watcher (poll every 10 s, fire once per minute) ───────────────
+// ── Time-of-day watcher (poll every 1 s, fire once per minute on :00) ────────
 
 async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
     let mut last_fired = String::new();
-    let mut ticker = interval(Duration::from_secs(10));
+    let mut ticker = interval(Duration::from_secs(1));
     ticker.tick().await;
 
     loop {
@@ -463,7 +534,8 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
             },
             &rules,
             &event_tx,
-        );
+        )
+        .await;
     }
 }
 
@@ -550,6 +622,27 @@ mod tests {
                 time: "08:00".into(),
                 days: vec![5]
             }
+        ));
+    }
+
+    #[test]
+    fn deduplicates_rapid_duplicate_lock_events() {
+        let base = Instant::now();
+        assert!(!is_duplicate_trigger(&Trigger::SystemLock, base));
+        // Duplicate within dedup window is suppressed
+        assert!(is_duplicate_trigger(
+            &Trigger::SystemLock,
+            base + Duration::from_millis(200)
+        ));
+        // Different trigger is NOT suppressed
+        assert!(!is_duplicate_trigger(
+            &Trigger::SystemUnlock,
+            base + Duration::from_millis(250)
+        ));
+        // Same trigger after window expires is allowed again
+        assert!(!is_duplicate_trigger(
+            &Trigger::SystemLock,
+            base + TRIGGER_DEDUP_WINDOW + Duration::from_millis(50)
         ));
     }
 }

@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::mpsc;
 
 use chrono::Local;
 use gpui_kit::{
@@ -505,21 +504,14 @@ impl RuleEditorView {
         };
 
         cx.spawn(async move |this, cx| {
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let res = openrgb::execute_action(&action, &target);
-                let timestamp = Local::now().format("%H:%M:%S").to_string();
-                let _ = tx.send((timestamp, res));
-            });
-
-            let result = cx
+            let (timestamp, res) = cx
                 .background_executor()
-                .spawn(async move { rx.recv().ok() })
+                .spawn(async move {
+                    let res = openrgb::execute_action(&action, &target);
+                    let timestamp = Local::now().format("%H:%M:%S").to_string();
+                    (timestamp, res)
+                })
                 .await;
-
-            let Some((timestamp, res)) = result else {
-                return;
-            };
 
             cx.update(|cx| {
                 let err_opt = res.as_ref().err().cloned();

@@ -1,5 +1,3 @@
-use std::sync::mpsc;
-
 use chrono::Local;
 use gpui_kit::{
     App, AsyncApp, Context, Entity, Global, Hsla, Rgba, Window,
@@ -108,28 +106,10 @@ pub fn refresh_hardware_async(
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let available = openrgb::is_available();
-            let (devices, dev_err) = match openrgb::refresh_devices() {
-                Ok(d) => (d, None),
-                Err(e) => (Vec::new(), Some(e)),
-            };
-            let (profiles, prof_err) = match openrgb::refresh_profiles() {
-                Ok(p) => (p, None),
-                Err(e) => (Vec::new(), Some(e)),
-            };
-            let _ = tx.send((available, devices, profiles, dev_err.or(prof_err)));
-        });
-
-        let result = cx
+        let (available, devices, profiles, err) = cx
             .background_executor()
-            .spawn(async move { rx.recv().ok() })
+            .spawn(async { openrgb::refresh_hardware() })
             .await;
-
-        let Some((available, devices, profiles, err)) = result else {
-            return;
-        };
 
         cx.update(|cx| {
             let dev_count = devices.len();
@@ -163,7 +143,7 @@ pub fn refresh_hardware_async(
     .detach();
 }
 
-/// Run an OpenRGB action on a worker thread, log it in `AppStore`, and optionally push a toast.
+/// Run an OpenRGB action on a background executor thread, log it in `AppStore`, and optionally push a toast.
 pub fn execute_action_async(
     store: Entity<AppStore>,
     window: Option<gpui_kit::AnyWindowHandle>,
@@ -176,21 +156,14 @@ pub fn execute_action_async(
     let action_label = action.summary();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = openrgb::execute_action(&action, &target);
-            let timestamp = Local::now().format("%H:%M:%S").to_string();
-            let _ = tx.send((timestamp, res));
-        });
-
-        let result = cx
+        let (timestamp, res) = cx
             .background_executor()
-            .spawn(async move { rx.recv().ok() })
+            .spawn(async move {
+                let res = openrgb::execute_action(&action, &target);
+                let timestamp = Local::now().format("%H:%M:%S").to_string();
+                (timestamp, res)
+            })
             .await;
-
-        let Some((timestamp, res)) = result else {
-            return;
-        };
 
         cx.update(|cx| {
             let err_opt = res.as_ref().err().cloned();
