@@ -1,36 +1,8 @@
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use crate::model::{DeviceTarget, RgbAction, RgbDevice};
 
-static DEVICES_CACHE: OnceLock<Mutex<Vec<RgbDevice>>> = OnceLock::new();
-static PROFILES_CACHE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-
-/// Pre-warm device and profile caches in background threads so the editor
-/// opens instantly instead of blocking the GTK main thread.
-pub fn prefetch() {
-    std::thread::spawn(|| {
-        let devices = list_devices().unwrap_or_default();
-        let _ = DEVICES_CACHE.get_or_init(|| Mutex::new(devices));
-    });
-    std::thread::spawn(|| {
-        let profiles = list_profiles().unwrap_or_default();
-        let _ = PROFILES_CACHE.get_or_init(|| Mutex::new(profiles));
-    });
-}
-
-pub fn list_devices_cached() -> Vec<RgbDevice> {
-    if let Some(m) = DEVICES_CACHE.get() {
-        return m.lock().unwrap().clone();
-    }
-    list_devices().unwrap_or_default()
-}
-
-pub fn list_profiles_cached() -> Vec<String> {
-    if let Some(m) = PROFILES_CACHE.get() {
-        return m.lock().unwrap().clone();
-    }
-    list_profiles().unwrap_or_default()
-}
+use crate::model::{
+    DeviceTarget, RgbAction, RgbDevice, format_rgb_hex, parse_hex_rgb, scale_rgb_brightness,
+};
 
 pub fn is_available() -> bool {
     Command::new("openrgb")
@@ -49,24 +21,58 @@ pub fn execute_action(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
         }
     }
     cmd.args(action_to_args(action));
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Failed to run openrgb: {}", e))?;
-    if status.success() {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run openrgb: {e}"))?;
+    if output.status.success() {
         Ok(())
     } else {
-        Err(format!("openrgb exited with status: {}", status))
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        Err(format!("OpenRGB error: {detail}"))
     }
 }
 
 /// Parse `openrgb --noautoconnect --list-devices` output.
 /// Lines like `0: Corsair K70 RGB` are extracted.
-pub fn list_devices() -> Result<Vec<RgbDevice>, String> {
+pub fn refresh_devices() -> Result<Vec<RgbDevice>, String> {
     let output = Command::new("openrgb")
         .args(["--noautoconnect", "--list-devices"])
         .output()
-        .map_err(|e| format!("Failed to run openrgb: {}", e))?;
+        .map_err(|e| format!("Failed to run openrgb: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            return Err(format!("OpenRGB device scan failed: {stderr}"));
+        }
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_devices_output(&stdout))
+}
+
+pub fn refresh_profiles() -> Result<Vec<String>, String> {
+    let output = Command::new("openrgb")
+        .args(["--noautoconnect", "--list-profiles"])
+        .output()
+        .map_err(|e| format!("Failed to run openrgb: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            return Err(format!("OpenRGB profile scan failed: {stderr}"));
+        }
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_profiles_output(&stdout))
+}
+
+fn parse_devices_output(stdout: &str) -> Vec<RgbDevice> {
     let mut devices = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
@@ -80,38 +86,87 @@ pub fn list_devices() -> Result<Vec<RgbDevice>, String> {
             }
         }
     }
-    Ok(devices)
+    devices
 }
 
-pub fn list_profiles() -> Result<Vec<String>, String> {
-    let output = Command::new("openrgb")
-        .args(&["--noautoconnect", "--list-profiles"])
-        .output()
-        .map_err(|e| format!("Failed to run openrgb: {}", e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let profiles = stdout
+fn parse_profiles_output(stdout: &str) -> Vec<String> {
+    stdout
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
-        .collect();
-    Ok(profiles)
+        .collect()
 }
 
 fn action_to_args(action: &RgbAction) -> Vec<String> {
     match action {
         RgbAction::TurnOff => vec!["-m".to_string(), "Off".to_string()],
         RgbAction::SetColor { hex, percent } => {
-            let hex = if *percent == 100 {
-                hex.clone()
+            let scaled_hex = if let Some((r, g, b)) = parse_hex_rgb(hex) {
+                if *percent >= 100 {
+                    format_rgb_hex(r, g, b)
+                } else {
+                    let (sr, sg, sb) = scale_rgb_brightness(r, g, b, *percent);
+                    format_rgb_hex(sr, sg, sb)
+                }
             } else {
-                let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-                let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-                let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-                let scale = |c: u8| -> u8 { (c as u32 * *percent as u32 / 100) as u8 };
-                format!("{:02X}{:02X}{:02X}", scale(r), scale(g), scale(b))
+                hex.trim().trim_start_matches('#').to_uppercase()
             };
-            vec!["-m".to_string(), "Static".to_string(), "-c".to_string(), hex]
+            vec![
+                "-m".to_string(),
+                "Static".to_string(),
+                "-c".to_string(),
+                scaled_hex,
+            ]
         }
         RgbAction::LoadProfile { name } => vec!["-p".to_string(), name.clone()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_to_args_scales_brightness_safely() {
+        let args = action_to_args(&RgbAction::SetColor {
+            hex: "FF8040".into(),
+            percent: 50,
+        });
+        assert_eq!(args, vec!["-m", "Static", "-c", "7F4020"]);
+
+        let args_turnoff = action_to_args(&RgbAction::TurnOff);
+        assert_eq!(args_turnoff, vec!["-m", "Off"]);
+
+        let args_profile = action_to_args(&RgbAction::LoadProfile {
+            name: "Gaming".into(),
+        });
+        assert_eq!(args_profile, vec!["-p", "Gaming"]);
+
+        // Malformed short hex must never panic
+        let args_short = action_to_args(&RgbAction::SetColor {
+            hex: "abc".into(),
+            percent: 50,
+        });
+        assert_eq!(args_short, vec!["-m", "Static", "-c", "ABC"]);
+    }
+
+    #[test]
+    fn parses_openrgb_device_and_profile_output() {
+        let dev_out = "\
+Attempting to connect to local OpenRGB server.
+0: Corsair Vengeance RGB DDR5
+1: Palit GeForce RTX 5070 Ti GamingPro-S
+  Type: GPU
+2: MSI PRO Z790-A MAX WIFI (MS-7E07)
+";
+        let devices = parse_devices_output(dev_out);
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].id, 0);
+        assert_eq!(devices[0].name, "Corsair Vengeance RGB DDR5");
+        assert_eq!(devices[2].id, 2);
+
+        let prof_out = "Gaming\n\nNightMode\n  Work  \n";
+        let profiles = parse_profiles_output(prof_out);
+        assert_eq!(profiles, vec!["Gaming", "NightMode", "Work"]);
     }
 }

@@ -7,6 +7,7 @@ pub enum TrayCmd {
     Hide,
     EnableAll,
     DisableAll,
+    TurnOffAll,
     Quit,
 }
 
@@ -36,7 +37,7 @@ impl ksni::Tray for AppTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Show".into(),
+                label: "Show Window".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::Show);
                 }),
@@ -44,7 +45,7 @@ impl ksni::Tray for AppTray {
             }
             .into(),
             StandardItem {
-                label: "Hide".into(),
+                label: "Hide Window".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::Hide);
                 }),
@@ -64,6 +65,14 @@ impl ksni::Tray for AppTray {
                 label: "Disable All Rules".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::DisableAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Turn Off All LEDs".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.sender.send(TrayCmd::TurnOffAll);
                 }),
                 ..Default::default()
             }

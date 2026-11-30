@@ -11,48 +11,30 @@ use std::env;
 use std::sync::mpsc;
 
 use app_state::new_shared_rules;
-use relm4::RelmApp;
 use tray::AppTray;
-use ui::window::{AppInit, AppWindow};
 
 fn main() {
     let start_in_tray = env::args().any(|a| a == "--tray");
-
-    // gtk::Application::run() re-parses std::env::args() as GApplication options.
-    // "--tray" isn't a registered GApplication option, so GLib rejects it with
-    // "Unknown option --tray" and quits before the window is ever created. Strip
-    // it here since we've already consumed it above via our own manual scan.
-    let gtk_args: Vec<String> = env::args().filter(|a| a != "--tray").collect();
-
-    openrgb::prefetch();
 
     let rules = new_shared_rules();
     let (tray_tx, tray_rx) = mpsc::channel();
     let (watcher_tx, watcher_rx) = mpsc::channel::<watcher::WatcherEvent>();
 
-    // ksni runs the tray in its own thread via D-Bus (no tokio needed)
+    // ksni runs the system tray on its own D-Bus thread
     ksni::TrayService::new(AppTray::new(tray_tx)).spawn();
 
-    // Tokio runtime lives on its own thread; all async watchers run there
+    // Background Tokio runtime runs all DBus, process, idle, and schedule watchers
     let rules_for_watchers = rules.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("tokio runtime");
+            .expect("failed to build tokio runtime");
         rt.block_on(async move {
             watcher::start_watchers(rules_for_watchers, watcher_tx);
             std::future::pending::<()>().await
         });
     });
 
-    let app = RelmApp::new("org.openrgb.ruler")
-        .with_args(gtk_args)
-        .visible_on_activate(!start_in_tray);
-    app.run::<AppWindow>(AppInit {
-        start_in_tray,
-        rules,
-        tray_rx,
-        watcher_rx,
-    });
+    ui::run_app(start_in_tray, rules, tray_rx, watcher_rx);
 }

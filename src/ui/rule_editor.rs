@@ -1,0 +1,1354 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::sync::mpsc;
+
+use chrono::Local;
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        h_flex,
+        input::{Input, InputState},
+        scroll::ScrollableElement as _,
+        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        tab::{Tab, TabBar},
+        tag::Tag,
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+
+use crate::app_state;
+use crate::model::{
+    DeviceTarget, RgbAction, Rule, Trigger, format_rgb_hex, normalize_hex, parse_hex_rgb,
+    parse_time_hhmm, scale_rgb_brightness,
+};
+use crate::openrgb;
+use crate::ui::state::{
+    AppStore, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast, refresh_hardware_async,
+    sample_running_processes,
+};
+
+const TRIGGER_TYPES: &[(usize, &str)] = &[
+    (0, "System Lock"),
+    (1, "System Unlock"),
+    (8, "Time of Day"),
+    (2, "Process Start"),
+    (3, "Process Stop"),
+    (4, "Session Idle"),
+    (5, "Session Active"),
+    (6, "Suspend"),
+    (7, "Resume"),
+];
+
+const LED_PRESETS: &[(&str, &str)] = &[
+    ("Red", "EF4444"),
+    ("Orange", "F97316"),
+    ("Amber", "F59E0B"),
+    ("Emerald", "22C55E"),
+    ("Cyan", "06B6D4"),
+    ("Sky", "38BDF8"),
+    ("Blue", "3B82F6"),
+    ("Indigo", "6366F1"),
+    ("Violet", "8B5CF6"),
+    ("Pink", "EC4899"),
+    ("Warm", "FFD8A8"),
+    ("White", "FFFFFF"),
+];
+
+const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+pub struct RuleEditorView {
+    store: Entity<AppStore>,
+    editing_rule_id: Option<String>,
+    editing_rule_enabled: bool,
+
+    name_input: Entity<InputState>,
+    process_input: Entity<InputState>,
+    idle_input: Entity<InputState>,
+    time_input: Entity<InputState>,
+    color_picker: Entity<ColorPickerState>,
+    brightness_slider: Entity<SliderState>,
+
+    triggers: Vec<Trigger>,
+    selected_trigger_type: usize,
+    running_processes: Vec<String>,
+    selected_days: [bool; 7],
+
+    action_tab: usize,
+    color_hex: String,
+    brightness: u8,
+    selected_profile: String,
+
+    specific_devices: bool,
+    selected_device_ids: HashSet<u32>,
+
+    error_message: Option<String>,
+    info_message: Option<String>,
+    testing_action: bool,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RuleEditorView {
+    pub fn open_in_sheet(
+        store: Entity<AppStore>,
+        existing: Option<Rule>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let is_edit = existing.is_some();
+        let editor = cx.new(|cx| Self::new(store, existing, window, cx));
+        let editor_for_footer = editor.clone();
+        let editor_for_body = editor.clone();
+        let initial_focus = Cell::new(true);
+
+        window.open_sheet(cx, move |sheet, window, cx| {
+            if initial_focus.replace(false) {
+                let focus_handle = editor_for_body.read(cx).name_input.focus_handle(cx);
+                focus_handle.focus(window, cx);
+            }
+
+            let testing = editor_for_footer.read(cx).testing_action;
+            let e_test = editor_for_footer.clone();
+            let e_save = editor_for_footer.clone();
+
+            sheet
+                .size(px(580.))
+                .resizable(false)
+                .overlay(true)
+                .overlay_closable(true)
+                .title(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(if is_edit {
+                                IconName::Pencil
+                            } else {
+                                IconName::Sparkles
+                            })
+                            .small()
+                            .text_color(cx.theme().primary),
+                        )
+                        .child(if is_edit {
+                            "Edit Automation Rule"
+                        } else {
+                            "Create Automation Rule"
+                        }),
+                )
+                .child(editor_for_body.clone())
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("editor-test-btn")
+                                .secondary()
+                                .icon(IconName::Play)
+                                .label(if testing {
+                                    "Testing..."
+                                } else {
+                                    "Test Action"
+                                })
+                                .loading(testing)
+                                .disabled(testing)
+                                .on_click(move |_, window, cx| {
+                                    e_test.update(cx, |ed, cx| ed.run_test_action(window, cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("editor-cancel-btn")
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| {
+                                            window.close_sheet(cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("editor-save-btn")
+                                        .primary()
+                                        .icon(IconName::Check)
+                                        .label(if is_edit { "Update Rule" } else { "Save Rule" })
+                                        .on_click(move |_, window, cx| {
+                                            e_save.update(cx, |ed, cx| ed.save_rule(window, cx));
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    fn new(
+        store: Entity<AppStore>,
+        existing: Option<Rule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_name = existing
+            .as_ref()
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        let initial_triggers = existing
+            .as_ref()
+            .map(|r| r.triggers.clone())
+            .unwrap_or_default();
+        let editing_rule_id = existing.as_ref().map(|r| r.id.clone());
+        let editing_rule_enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
+
+        let default_profile = store
+            .read(cx)
+            .profiles
+            .first()
+            .cloned()
+            .unwrap_or_default();
+
+        let (action_tab, color_hex, brightness, selected_profile) = match existing
+            .as_ref()
+            .map(|r| &r.action)
+        {
+            Some(RgbAction::TurnOff) | None => (0, "6366F1".to_string(), 100u8, default_profile),
+            Some(RgbAction::SetColor { hex, percent }) => (
+                1,
+                normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
+                (*percent).clamp(1, 100),
+                default_profile,
+            ),
+            Some(RgbAction::LoadProfile { name }) => (2, "6366F1".to_string(), 100u8, name.clone()),
+        };
+
+        let (specific_devices, selected_device_ids) = match existing
+            .as_ref()
+            .map(|r| &r.device_target)
+        {
+            Some(DeviceTarget::Specific { ids }) => (true, ids.iter().copied().collect()),
+            _ => (false, HashSet::new()),
+        };
+
+        let name_input = cx.new(|cx| {
+            let s = InputState::new(window, cx)
+                .placeholder("e.g. Night Mode, Gaming Profile, Screen Lock Off");
+            if initial_name.is_empty() {
+                s
+            } else {
+                s.default_value(initial_name)
+            }
+        });
+        let process_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. steam, obs"));
+        let idle_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("60")
+                .default_value("60")
+        });
+        let time_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("08:00")
+                .default_value("08:00")
+        });
+
+        let initial_hsla = hex_to_hsla(&color_hex);
+        let color_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_hsla));
+        let brightness_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(SliderValue::Single(brightness as f32))
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&store, |this, store, cx| {
+            if this.selected_profile.is_empty() {
+                if let Some(first) = store.read(cx).profiles.first() {
+                    this.selected_profile = first.clone();
+                }
+            }
+            cx.notify();
+        }));
+        subscriptions.push(cx.subscribe(
+            &color_picker,
+            |this, _, event: &ColorPickerEvent, cx| {
+                let ColorPickerEvent::Change(Some(hsla)) = event else {
+                    return;
+                };
+                this.color_hex = hsla_to_hex(*hsla);
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &brightness_slider,
+            |this, _, event: &SliderEvent, cx| {
+                let val = match event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
+                };
+                this.brightness = val.round().clamp(1.0, 100.0) as u8;
+                cx.notify();
+            },
+        ));
+
+        Self {
+            store,
+            editing_rule_id,
+            editing_rule_enabled,
+            name_input,
+            process_input,
+            idle_input,
+            time_input,
+            color_picker,
+            brightness_slider,
+            triggers: initial_triggers,
+            selected_trigger_type: 0,
+            running_processes: sample_running_processes(),
+            selected_days: [false; 7],
+            action_tab,
+            color_hex,
+            brightness,
+            selected_profile,
+            specific_devices,
+            selected_device_ids,
+            error_message: None,
+            info_message: None,
+            testing_action: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn add_current_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error_message = None;
+        self.info_message = None;
+
+        let trigger = match self.selected_trigger_type {
+            0 => Trigger::SystemLock,
+            1 => Trigger::SystemUnlock,
+            2 => {
+                let name = self.process_input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    self.error_message = Some("Enter a process name (e.g. steam).".to_string());
+                    cx.notify();
+                    return;
+                }
+                Trigger::ProcessStart { process_name: name }
+            }
+            3 => {
+                let name = self.process_input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    self.error_message = Some("Enter a process name (e.g. steam).".to_string());
+                    cx.notify();
+                    return;
+                }
+                Trigger::ProcessStop { process_name: name }
+            }
+            4 => {
+                let raw = self.idle_input.read(cx).value().to_string();
+                let Ok(secs) = raw.trim().parse::<u64>() else {
+                    self.error_message =
+                        Some("Idle timeout must be a valid number of seconds (1–86400).".into());
+                    cx.notify();
+                    return;
+                };
+                if !(1..=86400).contains(&secs) {
+                    self.error_message =
+                        Some("Idle timeout must be between 1 and 86400 seconds.".into());
+                    cx.notify();
+                    return;
+                }
+                Trigger::SessionIdle { seconds: secs }
+            }
+            5 => Trigger::SessionActive,
+            6 => Trigger::Suspend,
+            7 => Trigger::Resume,
+            8 => {
+                let raw = self.time_input.read(cx).value().to_string();
+                let Some(normalized) = parse_time_hhmm(&raw) else {
+                    self.error_message = Some(
+                        "Time must be in 24-hour HH:MM format (e.g. 08:00 or 22:30).".into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                self.time_input.update(cx, |input, cx| {
+                    input.set_value(normalized.clone(), window, cx);
+                });
+                let days: Vec<u8> = self
+                    .selected_days
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &active)| active.then_some(i as u8))
+                    .collect();
+                Trigger::TimeOfDay {
+                    time: normalized,
+                    days,
+                }
+            }
+            _ => return,
+        };
+
+        if self.triggers.contains(&trigger) {
+            self.error_message = Some("That exact trigger is already added to this rule.".into());
+            cx.notify();
+            return;
+        }
+        self.triggers.push(trigger);
+        cx.notify();
+    }
+
+    fn adjust_idle(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let current: i64 = self
+            .idle_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(60);
+        let next = (current + delta).clamp(1, 86400);
+        self.idle_input.update(cx, |input, cx| {
+            input.set_value(next.to_string(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn set_idle_value(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let val = value.to_string();
+        self.idle_input.update(cx, |input, cx| {
+            input.set_value(val, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn select_preset_color(&mut self, hex: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.color_hex = hex.to_uppercase();
+        let hsla = hex_to_hsla(&self.color_hex);
+        self.color_picker.update(cx, |picker, cx| {
+            picker.set_value(hsla, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn build_action(&self) -> Result<RgbAction, String> {
+        match self.action_tab {
+            0 => Ok(RgbAction::TurnOff),
+            1 => {
+                let hex = normalize_hex(&self.color_hex)
+                    .ok_or_else(|| "Pick a valid RGB color before continuing.".to_string())?;
+                Ok(RgbAction::SetColor {
+                    hex,
+                    percent: self.brightness.clamp(1, 100),
+                })
+            }
+            2 => {
+                let name = self.selected_profile.trim().to_string();
+                if name.is_empty() {
+                    return Err("Select an OpenRGB profile first (or create one in OpenRGB).".into());
+                }
+                Ok(RgbAction::LoadProfile { name })
+            }
+            _ => Err("Unknown action type selected.".into()),
+        }
+    }
+
+    fn build_target(&self) -> Result<DeviceTarget, String> {
+        if !self.specific_devices {
+            return Ok(DeviceTarget::All);
+        }
+        let mut ids: Vec<u32> = self.selected_device_ids.iter().copied().collect();
+        ids.sort_unstable();
+        if ids.is_empty() {
+            return Err("Select at least one target device, or switch to All Devices.".into());
+        }
+        Ok(DeviceTarget::Specific { ids })
+    }
+
+    fn run_test_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.error_message = None;
+        self.info_message = None;
+
+        let action = match self.build_action() {
+            Ok(a) => a,
+            Err(e) => {
+                self.error_message = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let target = match self.build_target() {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_message = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.testing_action = true;
+        cx.notify();
+        cx.refresh_windows();
+
+        let store = self.store.clone();
+        let action_label = action.summary();
+        let rule_name = {
+            let n = self.name_input.read(cx).value().trim().to_string();
+            if n.is_empty() {
+                "Editor Test".to_string()
+            } else {
+                n
+            }
+        };
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let res = openrgb::execute_action(&action, &target);
+                let timestamp = Local::now().format("%H:%M:%S").to_string();
+                let _ = tx.send((timestamp, res));
+            });
+
+            let result = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+
+            let Some((timestamp, res)) = result else {
+                return;
+            };
+
+            cx.update(|cx| {
+                let err_opt = res.as_ref().err().cloned();
+                store.update(cx, |s, cx| {
+                    s.record_activity(
+                        timestamp,
+                        rule_name,
+                        "Editor Test".to_string(),
+                        action_label.clone(),
+                        err_opt.clone(),
+                        cx,
+                    );
+                });
+
+                let _ = this.update(cx, |ed, cx| {
+                    ed.testing_action = false;
+                    match res {
+                        Ok(()) => {
+                            ed.info_message = Some(format!("Action executed: {action_label}"));
+                            ed.error_message = None;
+                        }
+                        Err(e) => {
+                            ed.error_message = Some(e);
+                            ed.info_message = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
+    fn save_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error_message = None;
+
+        let name = self.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.error_message = Some("Rule name cannot be empty.".into());
+            cx.notify();
+            return;
+        }
+
+        if self.triggers.is_empty() {
+            self.error_message =
+                Some("Add at least one trigger using '+ Add Trigger to Rule' before saving.".into());
+            cx.notify();
+            return;
+        }
+
+        let action = match self.build_action() {
+            Ok(a) => a,
+            Err(e) => {
+                self.error_message = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+
+        let device_target = match self.build_target() {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_message = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+
+        let is_edit = self.editing_rule_id.is_some();
+        let id = self
+            .editing_rule_id
+            .clone()
+            .unwrap_or_else(app_state::generate_id);
+        let rule = Rule {
+            id,
+            name: name.clone(),
+            enabled: self.editing_rule_enabled,
+            triggers: self.triggers.clone(),
+            action,
+            device_target,
+        };
+
+        let rules_handle = self.store.read(cx).rules.clone();
+        let save_res = if is_edit {
+            app_state::update_rule(&rules_handle, rule)
+        } else {
+            app_state::add_rule(&rules_handle, rule)
+        };
+
+        match save_res {
+            Ok(()) => {
+                self.store.update(cx, |_, cx| cx.notify());
+                window.close_sheet(cx);
+                let msg = if is_edit {
+                    format!("Updated rule \"{name}\"")
+                } else {
+                    format!("Created rule \"{name}\"")
+                };
+                push_toast(window, msg, false, cx);
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to save rule: {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_triggers_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let count = self.triggers.len();
+        let badge_text = if count == 0 {
+            "None added yet".to_string()
+        } else if count == 1 {
+            "1 trigger active".to_string()
+        } else {
+            format!("{count} triggers (any matches)")
+        };
+
+        v_flex()
+            .gap_3()
+            .p_3p5()
+            .rounded(theme.radius_tokens().lg)
+            .bg(theme.secondary.opacity(0.32))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("TRIGGERS"),
+                    )
+                    .child(if count == 0 {
+                        Tag::warning().outline().small().child(badge_text)
+                    } else {
+                        Tag::info().outline().small().child(badge_text)
+                    }),
+            )
+            .when(!self.triggers.is_empty(), |this| {
+                this.child(
+                    v_flex().gap_1p5().children(
+                        self.triggers.iter().enumerate().map(|(idx, trig)| {
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(theme.radius_tokens().md)
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            Icon::new(IconName::Zap)
+                                                .xsmall()
+                                                .text_color(theme.info),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .truncate()
+                                                .text_color(theme.foreground)
+                                                .child(trig.label()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("remove-trig", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if idx < this.triggers.len() {
+                                                this.triggers.remove(idx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                        }),
+                    ),
+                )
+            })
+            .child(v_flex().gap_1p5().children(TRIGGER_TYPES.chunks(3).enumerate().map(
+                |(row_idx, row)| {
+                    h_flex()
+                        .id(("trig-grid-row", row_idx))
+                        .gap_1p5()
+                        .children(row.iter().map(|&(type_id, label)| {
+                            let selected = self.selected_trigger_type == type_id;
+                            let btn = Button::new(("trig-type", type_id))
+                                .small()
+                                .flex_1()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_trigger_type = type_id;
+                                    this.error_message = None;
+                                    cx.notify();
+                                }));
+                            if selected { btn.primary() } else { btn.outline() }
+                        }))
+                },
+            )))
+            .when(
+                self.selected_trigger_type == 2 || self.selected_trigger_type == 3,
+                |this| {
+                    this.child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().child(Input::new(&self.process_input).small()))
+                                    .child(
+                                        Button::new("scan-procs")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("Scan")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.running_processes = sample_running_processes();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(!self.running_processes.is_empty(), |this| {
+                                this.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Running processes (click to fill):"),
+                                        )
+                                        .child(
+                                            h_flex().flex_wrap().gap_1().children(
+                                                self.running_processes.iter().enumerate().map(
+                                                    |(i, proc_name)| {
+                                                        let pname = proc_name.clone();
+                                                        Button::new(("proc-chip", i))
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label(proc_name.clone())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let p = pname.clone();
+                                                                    this.process_input.update(
+                                                                        cx,
+                                                                        |input, cx| {
+                                                                            input.set_value(
+                                                                                p, window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ))
+                                                    },
+                                                ),
+                                            ),
+                                        ),
+                                )
+                            }),
+                    )
+                },
+            )
+            .when(self.selected_trigger_type == 4, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Idle seconds:"),
+                                )
+                                .child(Button::new("idle-m10").outline().xsmall().label("-10").on_click(
+                                    cx.listener(|this, _, window, cx| this.adjust_idle(-10, window, cx)),
+                                ))
+                                .child(Button::new("idle-m1").outline().xsmall().label("-1").on_click(
+                                    cx.listener(|this, _, window, cx| this.adjust_idle(-1, window, cx)),
+                                ))
+                                .child(div().w(px(88.)).child(Input::new(&self.idle_input).small()))
+                                .child(Button::new("idle-p1").outline().xsmall().label("+1").on_click(
+                                    cx.listener(|this, _, window, cx| this.adjust_idle(1, window, cx)),
+                                ))
+                                .child(Button::new("idle-p10").outline().xsmall().label("+10").on_click(
+                                    cx.listener(|this, _, window, cx| this.adjust_idle(10, window, cx)),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Presets:"),
+                                )
+                                .children(
+                                    [
+                                        ("30s", "30"),
+                                        ("1m", "60"),
+                                        ("5m", "300"),
+                                        ("10m", "600"),
+                                        ("30m", "1800"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(p_idx, (lbl, secs))| {
+                                        Button::new(("idle-preset", p_idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_idle_value(secs, window, cx);
+                                            }))
+                                    }),
+                                ),
+                        ),
+                )
+            })
+            .when(self.selected_trigger_type == 8, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("24h Time (HH:MM):"),
+                                )
+                                .child(div().w(px(96.)).child(Input::new(&self.time_input).small()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Unchecked = every day"),
+                                ),
+                        )
+                        .child(h_flex().gap_1().children(DAY_NAMES.iter().enumerate().map(
+                            |(day_idx, name)| {
+                                let active = self.selected_days[day_idx];
+                                let btn = Button::new(("day-pill", day_idx))
+                                    .xsmall()
+                                    .flex_1()
+                                    .label(*name)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_days[day_idx] = !this.selected_days[day_idx];
+                                        cx.notify();
+                                    }));
+                                if active { btn.primary() } else { btn.outline() }
+                            },
+                        ))),
+                )
+            })
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("add-trigger-btn")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("Add Trigger to Rule")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_current_trigger(window, cx);
+                        })),
+                ),
+            )
+    }
+
+    fn render_action_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let store_snap = self.store.read(cx);
+        let profiles = store_snap.profiles.clone();
+        let refreshing = store_snap.hardware_refreshing;
+
+        let base_hsla = hex_to_hsla(&self.color_hex);
+        let scaled_hsla = hex_scaled_to_hsla(&self.color_hex, self.brightness);
+        let (r, g, b) = parse_hex_rgb(&self.color_hex).unwrap_or((99, 102, 241));
+        let (sr, sg, sb) = scale_rgb_brightness(r, g, b, self.brightness);
+        let scaled_hex = format_rgb_hex(sr, sg, sb);
+
+        v_flex()
+            .gap_3()
+            .p_3p5()
+            .rounded(theme.radius_tokens().lg)
+            .bg(theme.secondary.opacity(0.32))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child("RGB ACTION"),
+            )
+            .child(
+                TabBar::new("editor-action-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(self.action_tab)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.action_tab = *ix;
+                        this.error_message = None;
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label("Turn Off"))
+                    .child(Tab::new().label("Set Color"))
+                    .child(Tab::new().label("Load Profile")),
+            )
+            .when(self.action_tab == 0, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_center()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            Icon::new(IconName::Power)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Turns off all LEDs on the targeted OpenRGB devices (-m Off)."),
+                        ),
+                )
+            })
+            .when(self.action_tab == 1, |this| {
+                this.child(
+                    v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            ColorPicker::new(&self.color_picker)
+                                                .small()
+                                                .label(format!("#{}", self.color_hex)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Palette & HSLA picker"),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(theme.radius_tokens().md)
+                                        .bg(theme.secondary.opacity(0.6))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .size(px(14.))
+                                                .rounded_full()
+                                                .bg(base_hsla)
+                                                .border_1()
+                                                .border_color(theme.border),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(14.))
+                                                .rounded_full()
+                                                .bg(scaled_hsla)
+                                                .border_1()
+                                                .border_color(theme.border),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(format!("#{scaled_hex}")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex().gap_1p5().flex_wrap().children(
+                                LED_PRESETS.iter().enumerate().map(|(p_idx, &(_, hex))| {
+                                    let is_selected = self.color_hex.eq_ignore_ascii_case(hex);
+                                    let swatch_color = hex_to_hsla(hex);
+                                    div()
+                                        .id(("led-preset", p_idx))
+                                        .cursor_pointer()
+                                        .size(px(24.))
+                                        .rounded(theme.radius_tokens().sm)
+                                        .bg(swatch_color)
+                                        .border_2()
+                                        .border_color(if is_selected {
+                                            theme.foreground
+                                        } else {
+                                            theme.border
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_preset_color(hex, window, cx);
+                                        }))
+                                }),
+                            ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Brightness Scaling"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("{}%", self.brightness)),
+                                        ),
+                                )
+                                .child(Slider::new(&self.brightness_slider)),
+                        ),
+                )
+            })
+            .when(self.action_tab == 2, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Select an OpenRGB profile:"),
+                                )
+                                .child(
+                                    Button::new("ed-refresh-profiles")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Refresh")
+                                        .loading(refreshing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            refresh_hardware_async(
+                                                this.store.clone(),
+                                                Some(window.window_handle()),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when(profiles.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .rounded(theme.radius_tokens().md)
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No OpenRGB profiles found. Save a profile in OpenRGB first, then click Refresh."),
+                            )
+                        })
+                        .children(profiles.into_iter().enumerate().map(|(idx, prof)| {
+                            let selected = prof == self.selected_profile;
+                            let p_clone = prof.clone();
+                            h_flex()
+                                .id(("ed-prof-row", idx))
+                                .cursor_pointer()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(theme.radius_tokens().md)
+                                .bg(if selected {
+                                    theme.primary.opacity(0.14)
+                                } else {
+                                    theme.background
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_profile = p_clone.clone();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::Layers)
+                                        .xsmall()
+                                        .text_color(if selected {
+                                            theme.primary
+                                        } else {
+                                            theme.muted_foreground
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child(prof),
+                                )
+                        })),
+                )
+            })
+    }
+
+    fn render_devices_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let store_snap = self.store.read(cx);
+        let devices = store_snap.devices.clone();
+        let refreshing = store_snap.hardware_refreshing;
+
+        v_flex()
+            .gap_3()
+            .p_3p5()
+            .rounded(theme.radius_tokens().lg)
+            .bg(theme.secondary.opacity(0.32))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("TARGET DEVICES"),
+                    )
+                    .when(self.specific_devices, |this| {
+                        this.child(
+                            Button::new("ed-refresh-devs")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("Refresh")
+                                .loading(refreshing)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    refresh_hardware_async(
+                                        this.store.clone(),
+                                        Some(window.window_handle()),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                TabBar::new("editor-device-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(if self.specific_devices { 1 } else { 0 })
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.specific_devices = *ix == 1;
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label("All Devices"))
+                    .child(Tab::new().label("Specific Devices")),
+            )
+            .when(self.specific_devices, |this| {
+                this.child(
+                    v_flex()
+                        .gap_1p5()
+                        .when(devices.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .rounded(theme.radius_tokens().md)
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No OpenRGB devices detected. Ensure OpenRGB has device permissions, then click Refresh."),
+                            )
+                        })
+                        .children(devices.into_iter().map(|dev| {
+                            let checked = self.selected_device_ids.contains(&dev.id);
+                            let dev_id = dev.id;
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(theme.radius_tokens().md)
+                                .bg(if checked {
+                                    theme.primary.opacity(0.10)
+                                } else {
+                                    theme.background
+                                })
+                                .border_1()
+                                .border_color(if checked {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .child(
+                                    Checkbox::new(("ed-dev-chk", dev_id as usize))
+                                        .checked(checked)
+                                        .label(format!("#{}  {}", dev.id, dev.name))
+                                        .on_change(cx.listener(move |this, next: &bool, _, cx| {
+                                            if *next {
+                                                this.selected_device_ids.insert(dev_id);
+                                            } else {
+                                                this.selected_device_ids.remove(&dev_id);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+    }
+}
+
+impl Render for RuleEditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .id("rule-editor-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .pr_2()
+            .gap_4()
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.danger.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.danger)
+                        .child(Icon::new(IconName::CircleX).small().text_color(theme.danger))
+                        .child(div().text_sm().text_color(theme.foreground).child(err)),
+                )
+            })
+            .when_some(self.info_message.clone(), |this, info| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.success.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.success)
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .small()
+                                .text_color(theme.success),
+                        )
+                        .child(div().text_sm().text_color(theme.foreground).child(info)),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("RULE NAME"),
+                    )
+                    .child(Input::new(&self.name_input)),
+            )
+            .child(self.render_triggers_section(cx))
+            .child(self.render_action_section(cx))
+            .child(self.render_devices_section(cx))
+    }
+}

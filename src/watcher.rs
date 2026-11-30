@@ -1,15 +1,21 @@
-use std::collections::HashSet;
-use std::sync::{mpsc, Arc, RwLock};
+use chrono::{Datelike, Local, Timelike};
 use futures_util::StreamExt;
-use tokio::time::{interval, Duration};
-use chrono::{Timelike, Datelike};
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock, mpsc};
+use tokio::time::{Duration, interval};
 
 use crate::model::{Rule, Trigger};
 use crate::openrgb;
 
 #[derive(Debug, Clone)]
 pub enum WatcherEvent {
-    RuleFired { rule_name: String },
+    RuleFired {
+        rule_name: String,
+        trigger_label: String,
+        action_label: String,
+        timestamp: String,
+        error: Option<String>,
+    },
 }
 
 // ── DBus proxies ──────────────────────────────────────────────────────────────
@@ -35,15 +41,9 @@ trait Login1Session {
     #[zbus(signal)]
     fn unlock(&self) -> zbus::Result<()>;
 
-    /// Authoritative, DE-agnostic lock state: set by whichever component actually
-    /// locks the screen (GNOME Shell, kscreenlocker, swaylock-logind, ...), unlike
-    /// the `Lock`/`Unlock` signals above which only fire for explicit lock *requests*
-    /// (e.g. `loginctl lock-session`) and are not emitted by every desktop on manual lock.
     #[zbus(property)]
     fn locked_hint(&self) -> zbus::Result<bool>;
 
-    /// DE-agnostic idle flag. Only flips true once the desktop's own configured idle
-    /// timeout elapses, so it's an approximation, not a precise per-rule timer.
     #[zbus(property)]
     fn idle_hint(&self) -> zbus::Result<bool>;
 }
@@ -62,12 +62,18 @@ trait Login1Manager {
 
 /// Spawn all background watcher tasks. Called once at app startup.
 pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
-    let r1 = rules.clone(); let tx1 = event_tx.clone();
-    let r2 = rules.clone(); let tx2 = event_tx.clone();
-    let r3 = rules.clone(); let tx3 = event_tx.clone();
-    let r4 = rules.clone(); let tx4 = event_tx.clone();
-    let r5 = rules.clone(); let tx5 = event_tx.clone();
-    let r6 = rules;         let tx6 = event_tx;
+    let r1 = rules.clone();
+    let tx1 = event_tx.clone();
+    let r2 = rules.clone();
+    let tx2 = event_tx.clone();
+    let r3 = rules.clone();
+    let tx3 = event_tx.clone();
+    let r4 = rules.clone();
+    let tx4 = event_tx.clone();
+    let r5 = rules.clone();
+    let tx5 = event_tx.clone();
+    let r6 = rules;
+    let tx6 = event_tx;
 
     tokio::spawn(async move {
         if let Err(e) = screensaver_watcher(r1, tx1).await {
@@ -113,10 +119,21 @@ fn evaluate_trigger(
     }; // lock released before the (potentially slow) openrgb call
 
     if let Some((action, target, name)) = matched {
-        if let Err(e) = openrgb::execute_action(&action, &target) {
-            eprintln!("[watcher] openrgb action failed: {e}");
-        }
-        let _ = event_tx.send(WatcherEvent::RuleFired { rule_name: name });
+        let error = match openrgb::execute_action(&action, &target) {
+            Ok(()) => None,
+            Err(e) => {
+                eprintln!("[watcher] openrgb action failed: {e}");
+                Some(e)
+            }
+        };
+        let timestamp = Local::now().format("%H:%M:%S").to_string();
+        let _ = event_tx.send(WatcherEvent::RuleFired {
+            rule_name: name,
+            trigger_label: event.label(),
+            action_label: action.summary(),
+            timestamp,
+            error,
+        });
     }
 }
 
@@ -127,6 +144,7 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::SessionActive, Trigger::SessionActive) => true,
         (Trigger::Suspend, Trigger::Suspend) => true,
         (Trigger::Resume, Trigger::Resume) => true,
+        (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
             Trigger::ProcessStart { process_name: a },
             Trigger::ProcessStart { process_name: b },
@@ -136,8 +154,14 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
             Trigger::ProcessStop { process_name: b },
         ) => a == b,
         (
-            Trigger::TimeOfDay { time: rule_time, days: rule_days },
-            Trigger::TimeOfDay { time: event_time, days: event_days },
+            Trigger::TimeOfDay {
+                time: rule_time,
+                days: rule_days,
+            },
+            Trigger::TimeOfDay {
+                time: event_time,
+                days: event_days,
+            },
         ) => {
             rule_time == event_time
                 && (rule_days.is_empty() || event_days.iter().any(|d| rule_days.contains(d)))
@@ -171,15 +195,6 @@ async fn screensaver_watcher(
 
 // ── DBus: login1 Session (systemd-logind lock state, DE-agnostic) ─────────────
 
-/// Resolve the object path of the graphical session to watch. Tries, in order:
-/// 1. `GetSessionByPID` (works when this process's cgroup belongs to the login session)
-/// 2. `GetSession($XDG_SESSION_ID)`
-/// 3. `ListSessions` — pick the session bound to a real seat with `Active == true`.
-///
-/// The process running this app (e.g. launched from an editor's integrated terminal,
-/// a detached service, or a sandbox) may sit in its own logind session with no seat,
-/// separate from the actual desktop session — in that case (1) and (2) fail and (3)
-/// finds the real seat0 session instead.
 async fn resolve_own_session_path(
     manager: &zbus::Proxy<'_>,
 ) -> zbus::Result<zbus::zvariant::OwnedObjectPath> {
@@ -189,7 +204,10 @@ async fn resolve_own_session_path(
     }
 
     if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-        if let Ok(path) = manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,)).await {
+        if let Ok(path) = manager
+            .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
+            .await
+        {
             return Ok(path);
         }
     }
@@ -203,7 +221,13 @@ async fn resolve_own_session_path(
         if seat.is_empty() {
             continue;
         }
-        let props = zbus::Proxy::new(connection, "org.freedesktop.login1", path.clone(), "org.freedesktop.login1.Session").await?;
+        let props = zbus::Proxy::new(
+            connection,
+            "org.freedesktop.login1",
+            path.clone(),
+            "org.freedesktop.login1.Session",
+        )
+        .await?;
         if let Ok(active) = props.get_property::<bool>("Active").await {
             if active {
                 return Ok(path.clone());
@@ -287,12 +311,6 @@ async fn sleep_watcher(
 }
 
 // ── DBus: login1 Session IdleHint (approximate session-idle duration) ────────
-//
-// `IdleHint` only flips true once the desktop's own configured idle timeout
-// elapses (e.g. GNOME's screen-blank timer), so a rule's `seconds` value is
-// counted *from that point*, not from the user's actual last input. A rule
-// configured for less than the desktop's idle timeout will still only fire
-// after the desktop's own timeout is reached first.
 
 async fn idle_watcher(
     rules: Arc<RwLock<Vec<Rule>>>,
@@ -322,7 +340,9 @@ async fn idle_watcher(
             handle.abort();
         }
 
-        let Ok(true) = change.get().await else { continue };
+        let Ok(true) = change.get().await else {
+            continue;
+        };
 
         let thresholds: HashSet<u64> = {
             let Ok(guard) = rules.read() else { continue };
@@ -367,18 +387,22 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<W
             guard
                 .iter()
                 .filter(|r| r.enabled)
-                .flat_map(|r| r.triggers.iter().filter_map(|t| match t {
-                    Trigger::ProcessStart { process_name }
-                    | Trigger::ProcessStop { process_name } => Some(process_name.clone()),
-                    _ => None,
-                }))
+                .flat_map(|r| {
+                    r.triggers.iter().filter_map(|t| match t {
+                        Trigger::ProcessStart { process_name }
+                        | Trigger::ProcessStop { process_name } => Some(process_name.clone()),
+                        _ => None,
+                    })
+                })
                 .collect()
         };
 
         for name in current.difference(&prev) {
             if watched.contains(name) {
                 evaluate_trigger(
-                    &Trigger::ProcessStart { process_name: name.clone() },
+                    &Trigger::ProcessStart {
+                        process_name: name.clone(),
+                    },
                     &rules,
                     &event_tx,
                 );
@@ -388,7 +412,9 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<W
         for name in prev.difference(&current) {
             if watched.contains(name) {
                 evaluate_trigger(
-                    &Trigger::ProcessStop { process_name: name.clone() },
+                    &Trigger::ProcessStop {
+                        process_name: name.clone(),
+                    },
                     &rules,
                     &event_tx,
                 );
@@ -411,13 +437,18 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 
         let has_time_rule = {
             let Ok(guard) = rules.read() else { continue };
-            guard.iter().any(|r| r.enabled && r.triggers.iter().any(|t| matches!(t, Trigger::TimeOfDay { .. })))
+            guard.iter().any(|r| {
+                r.enabled
+                    && r.triggers
+                        .iter()
+                        .any(|t| matches!(t, Trigger::TimeOfDay { .. }))
+            })
         };
         if !has_time_rule {
             continue;
         }
 
-        let now = chrono::Local::now();
+        let now = Local::now();
         let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
         if time_str == last_fired {
             continue;
@@ -426,14 +457,18 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 
         let weekday = now.weekday().num_days_from_sunday() as u8;
         evaluate_trigger(
-            &Trigger::TimeOfDay { time: time_str, days: vec![weekday] },
+            &Trigger::TimeOfDay {
+                time: time_str,
+                days: vec![weekday],
+            },
             &rules,
             &event_tx,
         );
     }
 }
 
-fn get_running_processes() -> HashSet<String> {
+/// Inspect `/proc` and return the set of currently running process basenames.
+pub fn get_running_processes() -> HashSet<String> {
     let mut names = HashSet::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return names;
@@ -470,4 +505,51 @@ fn get_running_processes() -> HashSet<String> {
     }
 
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triggers_match_all_variants() {
+        assert!(triggers_match(&Trigger::SystemLock, &Trigger::SystemLock));
+        assert!(!triggers_match(&Trigger::SystemLock, &Trigger::SystemUnlock));
+        assert!(triggers_match(
+            &Trigger::SessionIdle { seconds: 60 },
+            &Trigger::SessionIdle { seconds: 60 }
+        ));
+        assert!(!triggers_match(
+            &Trigger::SessionIdle { seconds: 60 },
+            &Trigger::SessionIdle { seconds: 120 }
+        ));
+        assert!(triggers_match(
+            &Trigger::ProcessStart {
+                process_name: "steam".into()
+            },
+            &Trigger::ProcessStart {
+                process_name: "steam".into()
+            }
+        ));
+        assert!(triggers_match(
+            &Trigger::TimeOfDay {
+                time: "08:00".into(),
+                days: vec![]
+            },
+            &Trigger::TimeOfDay {
+                time: "08:00".into(),
+                days: vec![3]
+            }
+        ));
+        assert!(!triggers_match(
+            &Trigger::TimeOfDay {
+                time: "08:00".into(),
+                days: vec![1, 2]
+            },
+            &Trigger::TimeOfDay {
+                time: "08:00".into(),
+                days: vec![5]
+            }
+        ));
+    }
 }

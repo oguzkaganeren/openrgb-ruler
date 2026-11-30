@@ -1,56 +1,38 @@
 # OpenRGB Ruler
 
-A **GTK4** (Rust + relm4) desktop application that lets you define **trigger → RGB action** rules for automated RGB lighting control via [OpenRGB](https://openrgb.org/).
+A native **Rust + GPUI Kit** GPU-accelerated desktop application that lets you define **trigger → RGB action** rules for automated RGB lighting control via [OpenRGB](https://openrgb.org/).
 
-Replace manual shell scripts with a GUI-configurable rules engine — lock your screen, launch a game, or go idle, and your RGB lighting responds automatically.
-
-## Screenshots
-
-<img src="screens/image.png" alt="Empty Rules List" width="400">
-
-<img src="screens/image2.png" alt="Rule Editor — System Lock / Turn Off" width="400">
-
-<img src="screens/image3.png" alt="Rule Editor — Time of Day / Set Color" width="400">
+Replace manual shell scripts with a modern GUI-configurable rules engine — lock your screen, launch a game, go idle, suspend/resume, or schedule by time of day, and your RGB lighting responds automatically.
 
 ## Features
 
-- **Visual rules editor** — create, edit, reorder, and delete trigger→action rules without touching the terminal
-- **Multiple trigger types**:
-  - Screen lock / unlock (via DBus)
-  - Process start / stop (polls `/proc`)
-  - Session idle timeout
-  - Time of day (cron-style)
+- **Modern GPU-accelerated GPUI Kit UI** — custom title bar, Dark/Light theme switcher, shadcn-style sidebar navigation across **Automation Rules**, **Devices & Profiles**, and **Live Activity Log**, Lucide vector icons, and spring-animated controls
+- **Slide-over Rules Editor (`Sheet`)**:
+  - Create, edit, reorder priority (`▲` / `▼`), search, filter (`All` / `Active` / `Paused`), toggle, run immediately, and delete rules (with `AlertDialog` confirmation)
+  - Built-in **ColorPicker** (palette grid, HSLA sliders, synced `#RRGGBB` hex input), curated LED presets, brightness scaling slider (`1–100%`), and live base → scaled LED output preview
+  - Inline **Test Action** execution with spinner & real OpenRGB feedback
+- **Multi-trigger rules** (9 trigger types):
+  - Screen lock / unlock (`org.freedesktop.ScreenSaver` + `systemd-logind`)
+  - Process start / stop (polls `/proc`, with live running process scan in editor)
+  - Session idle timeout / session active
+  - System suspend / resume (`PrepareForSleep`)
+  - Time of day (`HH:MM` with weekday selection)
 - **Multiple RGB actions**:
-  - Turn off all LEDs
-  - Set a solid color (hex picker)
+  - Turn off LEDs
+  - Set solid color + brightness scaling
   - Load an OpenRGB profile
-  - Set brightness (via OpenRGB SDK)
-- **System tray** — the rules engine keeps running in the background even when the window is closed
-- **Auto-start** — optionally launch on login
-- **Live status bar** — shows OpenRGB connection state
+- **Per-device targeting & direct hardware control** — target all devices or specific device indices, inspect detected hardware, test device colors/off directly, and apply saved profiles in one click
+- **Live Activity Log & Toast Notifications** — chronological feed of automated rule fires, manual runs, and OpenRGB execution errors
+- **System tray** (`--tray`) — `QuitMode::Explicit` keeps the rules engine running in the background when the window is closed, with quick tray actions (`Show Window`, `Hide Window`, `Enable All Rules`, `Disable All Rules`, `Turn Off All LEDs`, `Quit`)
+- **Start on login** — manages `~/.config/autostart/openrgb-ruler.desktop`
 
 ## Requirements
 
-- Linux (KDE or GNOME recommended for DBus events)
-- GTK4 libraries (`gtk4` package)
+- Linux (Wayland or X11, Vulkan/OpenGL GPU driver, DBus session & system bus)
 - [`openrgb`](https://openrgb.org/) binary in `PATH`
-- OpenRGB server running (for profile/SDK actions)
+- OpenRGB udev permissions (or OpenRGB server running)
 
-## Installation
-
-### Arch Linux (AUR)
-
-Available on the AUR:
-
-- **[openrgb-ruler](https://aur.archlinux.org/packages/openrgb-ruler)** — stable release
-- **openrgb-ruler-git** — latest from `main`
-
-```bash
-# Stable release (recommended)
-yay -S openrgb-ruler
-```
-
-### Build from Source
+## Build from Source
 
 ```bash
 git clone https://github.com/oguzkaganeren/openrgb-ruler
@@ -63,37 +45,27 @@ cargo build
 cargo build --release
 
 # Run
-./target/release/openrgb-ruler-gtk
+./target/release/openrgb-ruler
+
+# Start minimized to system tray
+./target/release/openrgb-ruler --tray
 ```
-
-Requires: Rust toolchain (`rustup`), GTK4 development libraries (`gtk4` + `pkg-config`).
-
-## Quick Start
-
-1. Start **OpenRGB** and make sure it's running in server mode (`openrgb --server`).
-2. Launch **OpenRGB Ruler**.
-3. Click **+** to add a rule, choose a trigger (e.g. *Screen Lock*) and an action (e.g. *Turn Off*).
-4. Enable the rule and close the window — the engine keeps running in the tray.
 
 ## Rules Config
 
-Rules are stored at `~/.config/openrgb-ruler/rules.json`. You can back them up or sync them across machines manually.
+Rules are stored at `~/.config/openrgb-ruler/rules.json` (fully compatible with v1.x rule files).
 
 ## Stack
 
 | Layer | Technology |
 |-------|-----------|
-| UI | GTK4 + relm4 |
-| Language | Rust |
-| RGB control | OpenRGB CLI / SDK (port 6742) |
+| UI | GPUI Kit (`gpui-kit` + `gpui-component` + `gpui-kit-assets`) |
+| Language | Rust (Edition 2024) |
+| RGB control | OpenRGB CLI (`--noautoconnect`) |
 | System events | zbus (DBus), `/proc` polling |
 | System tray | ksni (StatusNotifierItem) |
-| Async runtime | Tokio |
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+| Async runtime | Tokio + GPUI executor |
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE.md](LICENSE.md).
+GNU General Public License v3.0 — see [LICENSE](LICENSE).

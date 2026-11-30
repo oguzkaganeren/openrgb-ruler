@@ -51,14 +51,21 @@ jobs:
           echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
 
           sed -i "0,/^version = \"[^\"]*\"/{s/^version = \"[^\"]*\"/version = \"$NEW_VERSION\"/}" Cargo.toml
-          cargo update --package openrgb-ruler-gtk
+          cargo update --package openrgb-ruler
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libgtk-4-dev \
             libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libvulkan-dev \
             pkg-config \
             build-essential
 
@@ -72,11 +79,11 @@ jobs:
         id: package
         run: |
           mkdir -p dist/icons
-          cp target/release/openrgb-ruler-gtk dist/
-          cp openrgb-ruler-gtk.desktop dist/
+          cp target/release/openrgb-ruler dist/
+          cp openrgb-ruler.desktop dist/
           cp icons/32x32.png icons/64x64.png icons/128x128.png icons/icon.png dist/icons/
-          TARBALL="dist/openrgb-ruler-gtk-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz"
-          tar -czf "$TARBALL" -C dist openrgb-ruler-gtk openrgb-ruler-gtk.desktop icons
+          TARBALL="dist/openrgb-ruler-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz"
+          tar -czf "$TARBALL" -C dist openrgb-ruler openrgb-ruler.desktop icons
           echo "sha256=$(sha256sum "$TARBALL" | cut -d' ' -f1)" >> $GITHUB_OUTPUT
 
       - name: Update PKGBUILD
@@ -105,7 +112,7 @@ jobs:
           name: OpenRGB Ruler v${{ steps.version.outputs.new_version }}
           draft: false
           prerelease: false
-          files: dist/openrgb-ruler-gtk-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz
+          files: dist/openrgb-ruler-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz
           body: |
             ## Changes in v${{ steps.version.outputs.new_version }}
 
@@ -115,11 +122,10 @@ jobs:
 
             Download the `.tar.gz`, extract and run:
             ```bash
-            tar -xzf openrgb-ruler-gtk-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz
-            ./openrgb-ruler-gtk
+            tar -xzf openrgb-ruler-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz
+            ./openrgb-ruler
             ```
 
             ## Requirements
-            - GTK4 runtime libraries (`libgtk-4-1`)
             - OpenRGB must be installed and accessible in PATH
-            - DBus session bus (standard on KDE/GNOME)
+            - DBus session & system bus (standard on KDE/GNOME/Wayland desktops)
