@@ -4,6 +4,14 @@ A native **Rust + GPUI Kit** GPU-accelerated desktop application that lets you d
 
 Replace manual shell scripts with a modern GUI-configurable rules engine — lock your screen, launch a game, go idle, suspend/resume, or schedule by time of day, and your RGB lighting responds automatically.
 
+## Screenshots
+
+### Automation Rules
+![Automation Rules](screens/automation-rules.png)
+
+### Devices & Profiles (Per-Zone RGB Control)
+![Devices & Profiles](screens/devices-profiles.png)
+
 ## Features
 
 - **Modern GPU-accelerated GPUI Kit UI** — custom title bar, Dark/Light theme switcher, shadcn-style sidebar navigation across **Automation Rules**, **Devices & Profiles**, and **Live Activity Log**, Lucide vector icons, and spring-animated controls
