@@ -4,15 +4,17 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config;
 use crate::model::{
-    DeviceTarget, RgbAction, RgbDevice, RgbZone, ZoneColorAssignment, ZoneTarget, format_rgb_hex,
-    parse_hex_rgb, scale_rgb_brightness,
+    DeviceTarget, RgbAction, RgbDevice, RgbZone, WallpaperColorMode, ZoneColorAssignment,
+    ZoneTarget, format_rgb_hex, parse_hex_rgb, scale_rgb_brightness,
 };
+use crate::wallpaper::{self, WallpaperPalette};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 6742;
@@ -48,6 +50,19 @@ const IO_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static BACKEND: OnceLock<Mutex<OpenRgbBackend>> = OnceLock::new();
+static FLOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+static FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Stop any active background wallpaper color-flow transition thread.
+pub fn stop_color_flow() {
+    FLOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+    FLOW_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// Returns `true` while a continuous wallpaper Color Flow transition is running.
+pub fn is_color_flow_active() -> bool {
+    FLOW_ACTIVE.load(Ordering::Relaxed)
+}
 
 fn backend() -> &'static Mutex<OpenRgbBackend> {
     BACKEND.get_or_init(|| Mutex::new(OpenRgbBackend::new()))
@@ -112,6 +127,7 @@ pub fn is_available() -> bool {
 /// Shut down any managed `openrgb --server` child process started by OpenRGB Ruler.
 /// Does nothing if we connected to an external user-managed OpenRGB server.
 pub fn shutdown() {
+    stop_color_flow();
     if let Ok(mut guard) = backend().lock() {
         guard.shutdown();
     }
@@ -133,6 +149,17 @@ fn execute_action_inner(
     target: &DeviceTarget,
     force_mode_update: bool,
 ) -> Result<(), String> {
+    // Always stop any running background color flow before executing a new action.
+    stop_color_flow();
+
+    if let RgbAction::MatchWallpaper {
+        mode: WallpaperColorMode::Flow,
+        percent,
+    } = action
+    {
+        return start_wallpaper_flow(*percent, target, force_mode_update);
+    }
+
     let mut guard = backend()
         .lock()
         .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
@@ -471,6 +498,11 @@ impl OpenRgbBackend {
             _ => None,
         };
 
+        let wallpaper_palette = match action {
+            RgbAction::MatchWallpaper { .. } => Some(wallpaper::current_wallpaper_palette()?),
+            _ => None,
+        };
+
         let saved_sizes = config::load_zone_sizes();
         self.with_reconnect(|client| match action {
             RgbAction::LoadProfile { name } => {
@@ -623,6 +655,18 @@ impl OpenRgbBackend {
                 client.flush()?;
                 Ok(())
             }
+            RgbAction::MatchWallpaper { mode, percent } => {
+                let palette = wallpaper_palette.as_ref().expect("resolved above");
+                apply_wallpaper_palette_sdk(
+                    client,
+                    palette,
+                    *mode,
+                    *percent,
+                    target,
+                    force_mode_update,
+                    &saved_sizes,
+                )
+            }
         })
     }
 }
@@ -631,6 +675,484 @@ impl Drop for OpenRgbBackend {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn scale_hex_rgb(hex: &str, percent: u8) -> (u8, u8, u8) {
+    let (r, g, b) = parse_hex_rgb(hex).unwrap_or((99, 102, 241));
+    if percent >= 100 {
+        (r, g, b)
+    } else {
+        scale_rgb_brightness(r, g, b, percent)
+    }
+}
+
+fn apply_wallpaper_palette_sdk(
+    client: &mut SdkClient,
+    palette: &WallpaperPalette,
+    mode: WallpaperColorMode,
+    percent: u8,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<(), SdkError> {
+    let resolved = resolve_targets(client, target)?;
+
+    match mode {
+        WallpaperColorMode::Vibrant | WallpaperColorMode::Dominant => {
+            let (r, g, b) = scale_hex_rgb(palette.color_for_mode(mode), percent);
+            for id in resolved.whole_devices {
+                let ctrl = client.request_controller_data(id)?;
+                let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+                apply_set_color(client, id, &ctrl, r, g, b, force_mode_update)?;
+            }
+            let single_zone_only = resolved.zone_only_count == 1 && !resolved.has_whole_devices;
+            for (dev_id, zone_ids) in resolved.device_zones {
+                let ctrl = client.request_controller_data(dev_id)?;
+                let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, saved_sizes)?;
+                let mut mode_synced = false;
+                for zone_id in zone_ids {
+                    apply_zone_color(
+                        client,
+                        dev_id,
+                        &ctrl,
+                        zone_id,
+                        r,
+                        g,
+                        b,
+                        true,
+                        force_mode_update,
+                        single_zone_only,
+                        &mut mode_synced,
+                    )?;
+                }
+            }
+        }
+        WallpaperColorMode::Palette | WallpaperColorMode::Flow => {
+            let scaled_colors: Vec<(u8, u8, u8)> = if palette.colors.is_empty() {
+                vec![scale_hex_rgb(&palette.vibrant, percent)]
+            } else {
+                palette
+                    .colors
+                    .iter()
+                    .map(|hex| scale_hex_rgb(hex, percent))
+                    .collect()
+            };
+            let mut color_idx = 0usize;
+            let mut next_rgb = || {
+                let c = scaled_colors[color_idx % scaled_colors.len()];
+                color_idx += 1;
+                c
+            };
+
+            for id in resolved.whole_devices {
+                let ctrl = client.request_controller_data(id)?;
+                let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+                let active_zones: Vec<u32> = ctrl
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, z)| z.leds_count > 0)
+                    .map(|(zi, _)| zi as u32)
+                    .collect();
+                let can_per_zone = active_zones.len() > 1
+                    && select_mode_for_per_led_color(&ctrl)
+                        .is_some_and(|mi| mode_supports_per_led(&ctrl.modes[mi]));
+
+                if can_per_zone {
+                    let mut mode_synced = false;
+                    for zone_id in active_zones {
+                        let (r, g, b) = next_rgb();
+                        apply_zone_color(
+                            client,
+                            id,
+                            &ctrl,
+                            zone_id,
+                            r,
+                            g,
+                            b,
+                            true,
+                            force_mode_update,
+                            false,
+                            &mut mode_synced,
+                        )?;
+                    }
+                } else {
+                    let (r, g, b) = next_rgb();
+                    apply_set_color(client, id, &ctrl, r, g, b, force_mode_update)?;
+                }
+            }
+
+            let single_zone_only = resolved.zone_only_count == 1 && !resolved.has_whole_devices;
+            for (dev_id, zone_ids) in resolved.device_zones {
+                let ctrl = client.request_controller_data(dev_id)?;
+                let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, saved_sizes)?;
+                let mut mode_synced = false;
+                for zone_id in zone_ids {
+                    let (r, g, b) = next_rgb();
+                    apply_zone_color(
+                        client,
+                        dev_id,
+                        &ctrl,
+                        zone_id,
+                        r,
+                        g,
+                        b,
+                        true,
+                        force_mode_update,
+                        single_zone_only,
+                        &mut mode_synced,
+                    )?;
+                }
+            }
+        }
+    }
+
+    client.flush()?;
+    Ok(())
+}
+
+// ── Smooth Wallpaper Color Flow Animator ──────────────────────────────────────
+
+const FLOW_FRAME_INTERVAL: Duration = Duration::from_millis(50); // 20 FPS
+const FLOW_SECONDS_PER_COLOR: f32 = 3.5;
+const FLOW_ZONE_PHASE_OFFSET: f32 = 0.35;
+
+#[derive(Clone, Debug)]
+enum FlowSlot {
+    PerLedDevice {
+        device_id: u32,
+        num_leds: usize,
+    },
+    PerLedZone {
+        device_id: u32,
+        zone_id: u32,
+        num_leds: usize,
+    },
+    ModeSpecificDevice {
+        device_id: u32,
+        mode_idx: i32,
+        mode_template: SdkMode,
+    },
+}
+
+fn build_flow_keyframes(palette: &WallpaperPalette, percent: u8) -> Vec<(u8, u8, u8)> {
+    let mut keys: Vec<(u8, u8, u8)> = palette
+        .colors
+        .iter()
+        .map(|h| scale_hex_rgb(h, percent))
+        .collect();
+    if keys.is_empty() {
+        keys.push(scale_hex_rgb(&palette.vibrant, percent));
+    }
+    if keys.len() == 1 {
+        // Generate a subtle breathing/harmonizing transition loop for single-color wallpapers.
+        let (r, g, b) = keys[0];
+        let lift = |c: u8| ((c as f32 * 1.18).min(255.0)) as u8;
+        let dim = |c: u8| ((c as f32 * 0.52).max(0.0)) as u8;
+        keys.push((lift(r), lift(g), lift(b)));
+        keys.push((dim(r), dim(g), dim(b)));
+    }
+    keys
+}
+
+/// Smoothly sample an RGB color along a cyclic keyframe list using cosine easing.
+fn sample_flow_color(keyframes: &[(u8, u8, u8)], phase: f32) -> (u8, u8, u8) {
+    let n = keyframes.len();
+    if n == 0 {
+        return (0, 0, 0);
+    }
+    if n == 1 {
+        return keyframes[0];
+    }
+    let wrapped = phase.rem_euclid(n as f32);
+    let idx = (wrapped.floor() as usize) % n;
+    let next = (idx + 1) % n;
+    let frac = wrapped - wrapped.floor();
+    let ease = 0.5 - 0.5 * (std::f32::consts::PI * frac).cos();
+
+    let (r0, g0, b0) = keyframes[idx];
+    let (r1, g1, b1) = keyframes[next];
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * ease).round().clamp(0.0, 255.0) as u8;
+    (lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
+}
+
+/// Prefer `Direct` mode for smooth real-time LED transitions (avoids flash/NVRAM writes on boards
+/// that persist `Static`), falling back to `Custom`, `Static`, or any color-capable mode.
+fn select_mode_for_direct_animation(ctrl: &SdkController) -> Option<usize> {
+    let find_named_per_led = |target: &str| {
+        ctrl.modes
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(target) && mode_supports_per_led(m))
+    };
+
+    if let Some(idx) = find_named_per_led("Direct") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named_per_led("Custom") {
+        return Some(idx);
+    }
+    if let Some(idx) = find_named_per_led("Static") {
+        return Some(idx);
+    }
+    if let Ok(active) = usize::try_from(ctrl.active_mode) {
+        if ctrl.modes.get(active).is_some_and(mode_supports_per_led) {
+            return Some(active);
+        }
+    }
+    if let Some(idx) = ctrl.modes.iter().position(mode_supports_per_led) {
+        return Some(idx);
+    }
+    select_mode_for_color(ctrl)
+}
+
+fn prepare_flow_slots_sdk(
+    client: &mut SdkClient,
+    target: &DeviceTarget,
+    keyframes: &[(u8, u8, u8)],
+    force_mode_update: bool,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<Vec<FlowSlot>, SdkError> {
+    let resolved = resolve_targets(client, target)?;
+    let mut slots: Vec<FlowSlot> = Vec::new();
+
+    for id in resolved.whole_devices {
+        let ctrl = client.request_controller_data(id)?;
+        let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+        let mode_idx = select_mode_for_direct_animation(&ctrl);
+        let can_per_led = mode_idx.is_some_and(|mi| mode_supports_per_led(&ctrl.modes[mi]));
+
+        if let Some(mi) = mode_idx {
+            let mut mode = ctrl.modes[mi].clone();
+            let mut brightness_adjusted = false;
+            if (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0
+                && mode.brightness == 0
+                && mode.brightness_max > 0
+            {
+                mode.brightness = mode.brightness_max;
+                brightness_adjusted = true;
+            }
+            if can_per_led {
+                let need_switch = force_mode_update
+                    || ctrl.active_mode != mi as i32
+                    || mode.color_mode != MODE_COLORS_PER_LED
+                    || brightness_adjusted;
+                if need_switch {
+                    mode.color_mode = MODE_COLORS_PER_LED;
+                    client.update_mode(id, mi as i32, &mode)?;
+                }
+                let active_zones: Vec<(u32, usize)> = ctrl
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, z)| z.leds_count > 0)
+                    .map(|(zi, z)| (zi as u32, z.leds_count as usize))
+                    .collect();
+                if active_zones.len() > 1 {
+                    for (zid, count) in active_zones {
+                        slots.push(FlowSlot::PerLedZone {
+                            device_id: id,
+                            zone_id: zid,
+                            num_leds: count,
+                        });
+                    }
+                } else if ctrl.num_leds > 0 {
+                    slots.push(FlowSlot::PerLedDevice {
+                        device_id: id,
+                        num_leds: ctrl.num_leds,
+                    });
+                }
+            } else if (mode.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0 {
+                mode.color_mode = MODE_COLORS_MODE_SPECIFIC;
+                let mut color_count = mode.colors.len().max(mode.colors_min as usize).max(1);
+                if mode.colors_max > 0 {
+                    color_count = color_count.min(mode.colors_max as usize);
+                }
+                mode.colors = vec![[0, 0, 0, 0]; color_count];
+                slots.push(FlowSlot::ModeSpecificDevice {
+                    device_id: id,
+                    mode_idx: mi as i32,
+                    mode_template: mode,
+                });
+            }
+        } else if ctrl.num_leds > 0 {
+            slots.push(FlowSlot::PerLedDevice {
+                device_id: id,
+                num_leds: ctrl.num_leds,
+            });
+        }
+    }
+
+    for (dev_id, zone_ids) in resolved.device_zones {
+        let ctrl = client.request_controller_data(dev_id)?;
+        let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, saved_sizes)?;
+        let mode_idx = select_mode_for_direct_animation(&ctrl);
+        let can_per_led = mode_idx.is_some_and(|mi| mode_supports_per_led(&ctrl.modes[mi]));
+
+        if let Some(mi) = mode_idx {
+            let mut mode = ctrl.modes[mi].clone();
+            let mut brightness_adjusted = false;
+            if (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0
+                && mode.brightness == 0
+                && mode.brightness_max > 0
+            {
+                mode.brightness = mode.brightness_max;
+                brightness_adjusted = true;
+            }
+            if can_per_led {
+                let need_switch = force_mode_update
+                    || ctrl.active_mode != mi as i32
+                    || mode.color_mode != MODE_COLORS_PER_LED
+                    || brightness_adjusted;
+                if need_switch {
+                    mode.color_mode = MODE_COLORS_PER_LED;
+                    client.update_mode(dev_id, mi as i32, &mode)?;
+                }
+                for zid in zone_ids {
+                    if let Some(z) = ctrl.zones.get(zid as usize) {
+                        if z.leds_count > 0 {
+                            slots.push(FlowSlot::PerLedZone {
+                                device_id: dev_id,
+                                zone_id: zid,
+                                num_leds: z.leds_count as usize,
+                            });
+                        }
+                    }
+                }
+            } else if (mode.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0 {
+                mode.color_mode = MODE_COLORS_MODE_SPECIFIC;
+                let mut color_count = mode.colors.len().max(mode.colors_min as usize).max(1);
+                if mode.colors_max > 0 {
+                    color_count = color_count.min(mode.colors_max as usize);
+                }
+                mode.colors = vec![[0, 0, 0, 0]; color_count];
+                slots.push(FlowSlot::ModeSpecificDevice {
+                    device_id: dev_id,
+                    mode_idx: mi as i32,
+                    mode_template: mode,
+                });
+            }
+        }
+    }
+
+    // Apply initial frame immediately so the user sees instant feedback.
+    render_flow_frame_sdk(client, &slots, keyframes, 0.0)?;
+    Ok(slots)
+}
+
+fn render_flow_frame_sdk(
+    client: &mut SdkClient,
+    slots: &[FlowSlot],
+    keyframes: &[(u8, u8, u8)],
+    base_phase: f32,
+) -> Result<(), SdkError> {
+    for (slot_idx, slot) in slots.iter().enumerate() {
+        let phase = base_phase + (slot_idx as f32) * FLOW_ZONE_PHASE_OFFSET;
+        let (r, g, b) = sample_flow_color(keyframes, phase);
+        match slot {
+            FlowSlot::PerLedDevice {
+                device_id,
+                num_leds,
+            } => {
+                client.update_leds(*device_id, *num_leds, [r, g, b, 0])?;
+            }
+            FlowSlot::PerLedZone {
+                device_id,
+                zone_id,
+                num_leds,
+            } => {
+                client.update_zone_leds(*device_id, *zone_id, *num_leds, [r, g, b, 0])?;
+            }
+            FlowSlot::ModeSpecificDevice {
+                device_id,
+                mode_idx,
+                mode_template,
+            } => {
+                let mut mode = mode_template.clone();
+                for c in &mut mode.colors {
+                    *c = [r, g, b, 0];
+                }
+                client.update_mode(*device_id, *mode_idx, &mode)?;
+            }
+        }
+    }
+    client.flush()?;
+    Ok(())
+}
+
+fn start_wallpaper_flow(
+    percent: u8,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    let palette = wallpaper::current_wallpaper_palette()?;
+    let keyframes = build_flow_keyframes(&palette, percent);
+    let my_gen = FLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let saved_sizes = config::load_zone_sizes();
+
+    let slots = {
+        let mut guard = backend()
+            .lock()
+            .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+        match guard.with_reconnect(|client| {
+            prepare_flow_slots_sdk(client, target, &keyframes, force_mode_update, &saved_sizes)
+        }) {
+            Ok(slots) => slots,
+            Err(sdk_err) => {
+                if has_openrgb_binary() && sdk_err.starts_with("OpenRGB SDK unavailable") {
+                    // Fallback to static palette/vibrant via CLI when SDK is unavailable.
+                    return execute_action_cli(
+                        &RgbAction::MatchWallpaper {
+                            mode: WallpaperColorMode::Palette,
+                            percent,
+                        },
+                        target,
+                    )
+                    .map_err(|cli_err| format!("{cli_err} ({sdk_err})"));
+                }
+                return Err(sdk_err);
+            }
+        }
+    };
+
+    if slots.is_empty() {
+        return Ok(());
+    }
+
+    FLOW_ACTIVE.store(true, Ordering::SeqCst);
+    let _ = thread::Builder::new()
+        .name("openrgb-flow".to_string())
+        .spawn(move || {
+            let start = Instant::now();
+            loop {
+                thread::sleep(FLOW_FRAME_INTERVAL);
+                if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                let elapsed = start.elapsed().as_secs_f32();
+                let base_phase = elapsed / FLOW_SECONDS_PER_COLOR;
+
+                let frame_res = {
+                    let Ok(mut guard) = backend().lock() else {
+                        break;
+                    };
+                    if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+                    guard.with_reconnect(|client| {
+                        render_flow_frame_sdk(client, &slots, &keyframes, base_phase)
+                    })
+                };
+
+                if frame_res.is_err() {
+                    break;
+                }
+            }
+            if FLOW_GENERATION.load(Ordering::SeqCst) == my_gen {
+                FLOW_ACTIVE.store(false, Ordering::SeqCst);
+            }
+        });
+
+    Ok(())
 }
 
 /// If the controller has any resizable zone currently at 0 LEDs whose size was saved in
@@ -1610,6 +2132,52 @@ fn format_scaled_hex(hex: &str, percent: u8) -> String {
 }
 
 fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
+    if let RgbAction::MatchWallpaper { mode, percent } = action {
+        let palette = wallpaper::current_wallpaper_palette()?;
+        if *mode == WallpaperColorMode::Palette {
+            if let DeviceTarget::Specific { ids, zones } = target {
+                let mut assignments = Vec::new();
+                let mut idx = 0usize;
+                for &dev_id in ids {
+                    assignments.push(ZoneColorAssignment {
+                        device_id: dev_id,
+                        zone_id: None,
+                        hex: palette.palette_color_at(idx).to_string(),
+                        percent: *percent,
+                        turn_off: false,
+                    });
+                    idx += 1;
+                }
+                for z in zones {
+                    if ids.contains(&z.device_id) {
+                        continue;
+                    }
+                    assignments.push(ZoneColorAssignment {
+                        device_id: z.device_id,
+                        zone_id: Some(z.zone_id),
+                        hex: palette.palette_color_at(idx).to_string(),
+                        percent: *percent,
+                        turn_off: false,
+                    });
+                    idx += 1;
+                }
+                if !assignments.is_empty() {
+                    return execute_action_cli(
+                        &RgbAction::SetZoneColors { assignments },
+                        &DeviceTarget::All,
+                    );
+                }
+            }
+        }
+        return execute_action_cli(
+            &RgbAction::SetColor {
+                hex: palette.color_for_mode(*mode).to_string(),
+                percent: *percent,
+            },
+            target,
+        );
+    }
+
     let mut cmd = Command::new("openrgb");
     cmd.arg("--noautoconnect");
 
@@ -1790,7 +2358,7 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
                 scaled_hex,
             ]
         }
-        RgbAction::SetZoneColors { .. } => Vec::new(),
+        RgbAction::SetZoneColors { .. } | RgbAction::MatchWallpaper { .. } => Vec::new(),
         RgbAction::LoadProfile { name } => vec!["-p".to_string(), name.clone()],
     }
 }
@@ -2447,6 +3015,145 @@ Attempting to connect to local OpenRGB server.
 
         let resize_packets = server_thread.join().unwrap();
         assert_eq!(resize_packets, vec![(3, 1, 16)]);
+    }
+
+    #[test]
+    fn wallpaper_palette_distributes_across_multizone_devices() {
+        use std::net::TcpListener;
+
+        let ctrl_buf = encode_test_multizone_controller_v4(
+            "Test Motherboard",
+            0,
+            &[make_mode(
+                "Static",
+                MODE_FLAG_HAS_PER_LED_COLOR,
+                MODE_COLORS_PER_LED,
+            )],
+            &[
+                ("JRGB1", 1, [0x00, 0x00, 0x00, 0x00]),
+                ("JARGB1", 4, [0x00, 0x00, 0x00, 0x00]),
+                ("JARGB2", 4, [0x00, 0x00, 0x00, 0x00]),
+            ],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut zone_updates: Vec<(u32, u32, [u8; 4])> = Vec::new();
+
+            let read_one = |s: &mut TcpStream| -> io::Result<(u32, u32, Vec<u8>)> {
+                let mut hdr = [0u8; HEADER_LEN];
+                s.read_exact(&mut hdr)?;
+                let dev = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let pid = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut body)?;
+                }
+                Ok((dev, pid, body))
+            };
+
+            let send_one = |s: &mut TcpStream, dev: u32, pid: u32, body: &[u8]| {
+                let mut hdr = [0u8; HEADER_LEN];
+                hdr[0..4].copy_from_slice(HEADER_MAGIC);
+                hdr[4..8].copy_from_slice(&dev.to_le_bytes());
+                hdr[8..12].copy_from_slice(&pid.to_le_bytes());
+                hdr[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                s.write_all(&hdr).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            while let Ok((dev, pid, body)) = read_one(&mut sock) {
+                match pid {
+                    PKT_REQUEST_PROTOCOL_VERSION => {
+                        send_one(&mut sock, 0, PKT_REQUEST_PROTOCOL_VERSION, &4u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_COUNT => {
+                        send_one(&mut sock, 0, PKT_REQUEST_CONTROLLER_COUNT, &1u32.to_le_bytes());
+                    }
+                    PKT_REQUEST_CONTROLLER_DATA => {
+                        send_one(&mut sock, dev, PKT_REQUEST_CONTROLLER_DATA, &ctrl_buf);
+                    }
+                    PKT_UPDATE_ZONE_LEDS => {
+                        let zone_idx = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                        let first_color = [body[10], body[11], body[12], body[13]];
+                        zone_updates.push((dev, zone_idx, first_color));
+                    }
+                    _ => {}
+                }
+            }
+            zone_updates
+        });
+
+        let palette = WallpaperPalette {
+            source_label: "test.png".into(),
+            image_path: None,
+            fingerprint: "test".into(),
+            vibrant: "FF0000".into(),
+            dominant: "00FF00".into(),
+            colors: vec!["FF0000".into(), "00FF00".into(), "0000FF".into()],
+        };
+
+        let mut client =
+            SdkClient::connect("127.0.0.1", port, Duration::from_secs(1)).expect("connect");
+        apply_wallpaper_palette_sdk(
+            &mut client,
+            &palette,
+            WallpaperColorMode::Palette,
+            50,
+            &DeviceTarget::All,
+            false,
+            &BTreeMap::new(),
+        )
+        .expect("apply palette");
+        drop(client);
+
+        let updates = server_thread.join().unwrap();
+        assert_eq!(
+            updates,
+            vec![
+                (0, 0, [127, 0, 0, 0]),
+                (0, 1, [0, 127, 0, 0]),
+                (0, 2, [0, 0, 127, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn flow_color_interpolation_and_direct_mode_selection() {
+        let keys = vec![(255, 0, 0), (0, 0, 255)];
+        assert_eq!(sample_flow_color(&keys, 0.0), (255, 0, 0));
+        assert_eq!(sample_flow_color(&keys, 0.5), (128, 0, 128));
+        assert_eq!(sample_flow_color(&keys, 1.0), (0, 0, 255));
+        assert_eq!(sample_flow_color(&keys, 2.0), (255, 0, 0));
+
+        // Single-color wallpaper expands into a subtle 3-stop breathing transition loop
+        let single_palette = WallpaperPalette {
+            source_label: "Solid #0080FF".into(),
+            image_path: None,
+            fingerprint: "solid:0080FF".into(),
+            vibrant: "0080FF".into(),
+            dominant: "0080FF".into(),
+            colors: vec!["0080FF".into()],
+        };
+        assert_eq!(build_flow_keyframes(&single_palette, 100).len(), 3);
+
+        // Direct mode is preferred over Static for smooth real-time transitions
+        let ctrl = SdkController {
+            name: "Board".into(),
+            active_mode: 0,
+            modes: vec![
+                make_mode("Static", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+                make_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, MODE_COLORS_PER_LED),
+            ],
+            zones: vec![],
+            num_leds: 12,
+            led_colors: vec![],
+        };
+        assert_eq!(select_mode_for_direct_animation(&ctrl), Some(1));
     }
 
     #[test]

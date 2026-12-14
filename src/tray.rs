@@ -7,6 +7,7 @@ pub enum TrayCmd {
     Hide,
     EnableAll,
     DisableAll,
+    SyncWallpaper,
     TurnOffAll,
     Quit,
 }
@@ -65,6 +66,14 @@ impl ksni::Tray for AppTray {
                 label: "Disable All Rules".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::DisableAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Sync LEDs to Wallpaper".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.sender.send(TrayCmd::SyncWallpaper);
                 }),
                 ..Default::default()
             }

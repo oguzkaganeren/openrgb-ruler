@@ -5,6 +5,7 @@ mod model;
 mod openrgb;
 mod tray;
 mod ui;
+mod wallpaper;
 mod watcher;
 
 use std::env;

@@ -28,11 +28,14 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::autostart;
-use crate::model::{DeviceTarget, RgbAction, RgbDevice, Rule, Trigger, ZoneTarget};
+use crate::model::{
+    DeviceTarget, RgbAction, RgbDevice, Rule, Trigger, WallpaperColorMode, ZoneTarget,
+};
+use crate::openrgb;
 use crate::ui::rule_editor::RuleEditorView;
 use crate::ui::state::{
     AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast,
-    refresh_hardware_async, resize_zone_async,
+    refresh_hardware_async, refresh_wallpaper_async, resize_zone_async,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +84,7 @@ pub struct AppView {
     editing_zone_size: Option<(u32, u32)>,
     zone_size_input: Entity<InputState>,
     synced_hw_gen: u64,
+    quick_wallpaper_mode: WallpaperColorMode,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -117,6 +121,7 @@ impl AppView {
             editing_zone_size: None,
             zone_size_input,
             synced_hw_gen: 0,
+            quick_wallpaper_mode: WallpaperColorMode::Flow,
             _subscriptions: subscriptions,
         }
     }
@@ -602,6 +607,26 @@ impl AppView {
                         .gap_3()
                         .pb_1()
                         .child(
+                            Button::new("sidebar-sync-wp")
+                                .outline()
+                                .small()
+                                .w_full()
+                                .icon(IconName::Sparkles)
+                                .label("Sync to Wallpaper")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let mode = this.quick_wallpaper_mode;
+                                    execute_action_async(
+                                        this.store.clone(),
+                                        Some(window.window_handle()),
+                                        "Wallpaper Sync".to_string(),
+                                        "Manual Sync".to_string(),
+                                        RgbAction::MatchWallpaper { mode, percent: 100 },
+                                        DeviceTarget::All,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
                             Button::new("sidebar-all-off")
                                 .danger()
                                 .outline()
@@ -953,6 +978,7 @@ impl AppView {
             .target_summary_override(known_devices)
             .unwrap_or_else(|| rule.device_target.summary(known_devices));
 
+        let wp_palette = self.store.read(cx).wallpaper_palette.clone();
         let accent_color = if !enabled {
             theme.border
         } else {
@@ -962,6 +988,10 @@ impl AppView {
                     .iter()
                     .find(|a| !a.turn_off)
                     .map(|a| hex_to_hsla(&a.hex))
+                    .unwrap_or(theme.primary),
+                RgbAction::MatchWallpaper { mode, .. } => wp_palette
+                    .as_ref()
+                    .map(|p| hex_to_hsla(p.color_for_mode(*mode)))
                     .unwrap_or(theme.primary),
                 RgbAction::LoadProfile { .. } => theme.primary,
                 RgbAction::TurnOff => theme.muted_foreground,
@@ -1144,6 +1174,41 @@ impl AppView {
                                             .child(action_summary),
                                     )
                                 }
+                                RgbAction::MatchWallpaper { mode, .. } => {
+                                    let dots: Vec<Hsla> = match &wp_palette {
+                                        Some(p) => match mode {
+                                            WallpaperColorMode::Palette
+                                            | WallpaperColorMode::Flow => {
+                                                p.colors.iter().take(4).map(|h| hex_to_hsla(h)).collect()
+                                            }
+                                            _ => vec![hex_to_hsla(p.color_for_mode(*mode))],
+                                        },
+                                        None => Vec::new(),
+                                    };
+                                    Tag::secondary().small().child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when(dots.is_empty(), |this| {
+                                                this.child(Icon::new(IconName::Sparkles).xsmall())
+                                            })
+                                            .when(!dots.is_empty(), |this| {
+                                                this.child(
+                                                    h_flex().gap_0p5().items_center().children(
+                                                        dots.into_iter().map(|dot| {
+                                                            div()
+                                                                .size(px(9.))
+                                                                .rounded_full()
+                                                                .bg(dot)
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                        }),
+                                                    ),
+                                                )
+                                            })
+                                            .child(action_summary),
+                                    )
+                                }
                                 RgbAction::LoadProfile { .. } => {
                                     Tag::primary().outline().small().child(
                                         h_flex()
@@ -1275,6 +1340,17 @@ impl AppView {
         let refreshing = store_snap.hardware_refreshing;
         let devices = store_snap.devices.clone();
         let profiles = store_snap.profiles.clone();
+        let wp_palette = store_snap.wallpaper_palette.clone();
+        let wp_error = store_snap.wallpaper_error.clone();
+        let wp_refreshing = store_snap.wallpaper_refreshing;
+        let quick_wp_mode = self.quick_wallpaper_mode;
+        let flow_active = openrgb::is_color_flow_active();
+        let quick_wp_mode_idx = match quick_wp_mode {
+            WallpaperColorMode::Vibrant => 0,
+            WallpaperColorMode::Dominant => 1,
+            WallpaperColorMode::Palette => 2,
+            WallpaperColorMode::Flow => 3,
+        };
 
         v_flex()
             .size_full()
@@ -1349,6 +1425,281 @@ impl AppView {
                     .overflow_y_scrollbar()
                     .pr_2()
                     .gap_6()
+                    .child(
+                        v_flex()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("WALLPAPER COLOR SYNC"),
+                                            )
+                                            .when_some(wp_palette.as_ref(), |this, p| {
+                                                this.child(
+                                                    Tag::secondary()
+                                                        .xsmall()
+                                                        .child(p.source_label.clone()),
+                                                )
+                                            })
+                                            .when(flow_active, |this| {
+                                                this.child(
+                                                    Tag::success().outline().xsmall().child("Flowing"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .when(flow_active, |this| {
+                                                this.child(
+                                                    Button::new("dev-stop-flow")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(IconName::Pause)
+                                                        .label("Stop Flow")
+                                                        .on_click(cx.listener(|_, _, window, cx| {
+                                                            openrgb::stop_color_flow();
+                                                            push_toast(
+                                                                window,
+                                                                "Stopped wallpaper color flow",
+                                                                false,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("dev-refresh-wp")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::RefreshCw)
+                                                    .label("Refresh Wallpaper")
+                                                    .loading(wp_refreshing)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        refresh_wallpaper_async(
+                                                            this.store.clone(),
+                                                            Some(window.window_handle()),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .p_3p5()
+                                    .rounded(theme.radius_tokens().lg)
+                                    .bg(theme.secondary.opacity(0.28))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .flex_wrap()
+                                            .child(
+                                                v_flex()
+                                                    .gap_1()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(theme.foreground)
+                                                            .child("Match LEDs to Desktop Background"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(match (&wp_palette, &wp_error) {
+                                                                (Some(p), _) => format!(
+                                                                    "Extracted {} colors (Vibrant #{} · Dominant #{}). Click any swatch to apply, or sync all devices.",
+                                                                    p.colors.len(),
+                                                                    p.vibrant,
+                                                                    p.dominant
+                                                                ),
+                                                                (None, Some(err)) => err.clone(),
+                                                                (None, None) => "Scanning active desktop wallpaper...".to_string(),
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        TabBar::new("quick-wp-mode-tabs")
+                                                            .segmented()
+                                                            .xsmall()
+                                                            .selected_index(quick_wp_mode_idx)
+                                                            .on_click(cx.listener(
+                                                                |this, ix: &usize, _, cx| {
+                                                                    this.quick_wallpaper_mode =
+                                                                        match *ix {
+                                                                            1 => WallpaperColorMode::Dominant,
+                                                                            2 => WallpaperColorMode::Palette,
+                                                                            3 => WallpaperColorMode::Flow,
+                                                                            _ => WallpaperColorMode::Vibrant,
+                                                                        };
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(Tab::new().label("Vibrant"))
+                                                            .child(Tab::new().label("Dominant"))
+                                                            .child(Tab::new().label("Palette"))
+                                                            .child(Tab::new().label("Flow")),
+                                                    )
+                                                    .child(
+                                                        Button::new("quick-wp-sync-btn")
+                                                            .primary()
+                                                            .small()
+                                                            .icon(IconName::Sparkles)
+                                                            .label("Sync LEDs")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    execute_action_async(
+                                                                        this.store.clone(),
+                                                                        Some(window.window_handle()),
+                                                                        "Wallpaper Sync".to_string(),
+                                                                        "Direct Control".to_string(),
+                                                                        RgbAction::MatchWallpaper {
+                                                                            mode: quick_wp_mode,
+                                                                            percent: 100,
+                                                                        },
+                                                                        DeviceTarget::All,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("quick-wp-rule-btn")
+                                                            .outline()
+                                                            .small()
+                                                            .icon(IconName::Plus)
+                                                            .label("Auto-Sync Rule")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let draft = Rule {
+                                                                        id: String::new(),
+                                                                        name: "Wallpaper RGB Sync"
+                                                                            .to_string(),
+                                                                        enabled: true,
+                                                                        triggers: vec![
+                                                                            Trigger::WallpaperChanged,
+                                                                        ],
+                                                                        action: RgbAction::MatchWallpaper {
+                                                                            mode: quick_wp_mode,
+                                                                            percent: 100,
+                                                                        },
+                                                                        device_target:
+                                                                            DeviceTarget::All,
+                                                                    };
+                                                                    RuleEditorView::open_draft_in_sheet(
+                                                                        this.store.clone(),
+                                                                        draft,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(wp_palette.clone(), |this, palette| {
+                                        let active_single = match quick_wp_mode {
+                                            WallpaperColorMode::Vibrant => Some(palette.vibrant.clone()),
+                                            WallpaperColorMode::Dominant => Some(palette.dominant.clone()),
+                                            WallpaperColorMode::Palette | WallpaperColorMode::Flow => None,
+                                        };
+                                        this.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .children(palette.colors.into_iter().enumerate().map(
+                                                    |(idx, hex)| {
+                                                        let hex_click = hex.clone();
+                                                        let is_highlighted = match &active_single {
+                                                            Some(target_hex) => {
+                                                                target_hex.eq_ignore_ascii_case(&hex)
+                                                            }
+                                                            None => true,
+                                                        };
+                                                        let swatch_hsla = hex_to_hsla(&hex);
+                                                        h_flex()
+                                                            .id(("dev-wp-swatch", idx))
+                                                            .cursor_pointer()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded(theme.radius_tokens().md)
+                                                            .bg(if is_highlighted {
+                                                                theme.primary.opacity(0.12)
+                                                            } else {
+                                                                theme.background
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_highlighted {
+                                                                theme.primary.opacity(0.75)
+                                                            } else {
+                                                                theme.border
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    execute_action_async(
+                                                                        this.store.clone(),
+                                                                        Some(window.window_handle()),
+                                                                        "Wallpaper Swatch".to_string(),
+                                                                        "Direct Control".to_string(),
+                                                                        RgbAction::SetColor {
+                                                                            hex: hex_click.clone(),
+                                                                            percent: 100,
+                                                                        },
+                                                                        DeviceTarget::All,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(14.))
+                                                                    .rounded_full()
+                                                                    .bg(swatch_hsla)
+                                                                    .border_1()
+                                                                    .border_color(theme.border),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_medium()
+                                                                    .text_color(theme.foreground)
+                                                                    .child(format!("#{hex}")),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(
                         v_flex()
                             .gap_2p5()

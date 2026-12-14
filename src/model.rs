@@ -181,6 +181,8 @@ pub enum Trigger {
     Resume,
     /// Fire at a specific time. `time` is "HH:MM" (24-hour). `days` is 0=Sun…6=Sat; empty = every day.
     TimeOfDay { time: String, days: Vec<u8> },
+    /// Fired when the desktop wallpaper (or solid background color) changes.
+    WallpaperChanged,
 }
 
 impl Trigger {
@@ -216,6 +218,7 @@ impl Trigger {
                     format!("At {time} · {}", list.join(", "))
                 }
             }
+            Trigger::WallpaperChanged => "Wallpaper Changed".to_string(),
         }
     }
 }
@@ -254,6 +257,30 @@ impl ZoneColorAssignment {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WallpaperColorMode {
+    /// Pick the most vibrant prominent accent color from the wallpaper (best for LEDs).
+    #[default]
+    Vibrant,
+    /// Pick the largest dominant color area from the wallpaper.
+    Dominant,
+    /// Distribute extracted palette colors across targeted devices and RGB zones.
+    Palette,
+    /// Continuously and smoothly transition through the wallpaper's color palette across devices/zones.
+    Flow,
+}
+
+impl WallpaperColorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            WallpaperColorMode::Vibrant => "Vibrant",
+            WallpaperColorMode::Dominant => "Dominant",
+            WallpaperColorMode::Palette => "Palette",
+            WallpaperColorMode::Flow => "Color Flow",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum RgbAction {
@@ -261,6 +288,13 @@ pub enum RgbAction {
     SetColor { hex: String, percent: u8 },
     SetZoneColors { assignments: Vec<ZoneColorAssignment> },
     LoadProfile { name: String },
+    /// Extract colors from the current desktop wallpaper and apply them to targeted devices/zones.
+    MatchWallpaper {
+        #[serde(default)]
+        mode: WallpaperColorMode,
+        #[serde(default = "default_brightness")]
+        percent: u8,
+    },
 }
 
 impl RgbAction {
@@ -292,6 +326,9 @@ impl RgbAction {
                 }
             }
             RgbAction::LoadProfile { name } => format!("Profile: {name}"),
+            RgbAction::MatchWallpaper { mode, percent } => {
+                format!("Wallpaper · {} · {}%", mode.label(), percent)
+            }
         }
     }
 
@@ -495,5 +532,31 @@ mod tests {
             action.target_summary_override(&devices).as_deref(),
             Some("#3 MSI PRO Z790-A MAX WIFI (2 targets)")
         );
+    }
+
+    #[test]
+    fn wallpaper_trigger_and_action_roundtrip() {
+        let rule = Rule {
+            id: "wp-1".into(),
+            name: "Wallpaper Sync".into(),
+            enabled: true,
+            triggers: vec![Trigger::WallpaperChanged],
+            action: RgbAction::MatchWallpaper {
+                mode: WallpaperColorMode::Palette,
+                percent: 85,
+            },
+            device_target: DeviceTarget::All,
+        };
+        let encoded = serde_json::to_string(&rule).expect("serialize wallpaper rule");
+        let decoded: Rule = serde_json::from_str(&encoded).expect("deserialize wallpaper rule");
+        assert_eq!(decoded, rule);
+        assert_eq!(Trigger::WallpaperChanged.label(), "Wallpaper Changed");
+        assert_eq!(rule.action.summary(), "Wallpaper · Palette · 85%");
+
+        let flow_action = RgbAction::MatchWallpaper {
+            mode: WallpaperColorMode::Flow,
+            percent: 90,
+        };
+        assert_eq!(flow_action.summary(), "Wallpaper · Color Flow · 90%");
     }
 }

@@ -11,13 +11,15 @@ use gpui_kit::{
 };
 
 use crate::app_state::{self, SharedRules};
-use crate::model::{DeviceTarget, RgbAction};
+use crate::model::{DeviceTarget, RgbAction, WallpaperColorMode};
 use crate::openrgb;
 use crate::tray::TrayCmd;
 use crate::watcher::WatcherEvent;
 
 use app_view::AppView;
-use state::{AppStore, GlobalStore, execute_action_async, refresh_hardware_async};
+use state::{
+    AppStore, GlobalStore, execute_action_async, refresh_hardware_async, refresh_wallpaper_async,
+};
 
 pub fn run_app(
     start_in_tray: bool,
@@ -35,8 +37,9 @@ pub fn run_app(
             let store = cx.new(|_| AppStore::new(rules));
             cx.set_global(GlobalStore(store.clone()));
 
-            // Initial non-blocking hardware discovery
+            // Initial non-blocking hardware & wallpaper discovery
             refresh_hardware_async(store.clone(), None, false, cx);
+            refresh_wallpaper_async(store.clone(), None, false, cx);
 
             if !start_in_tray {
                 open_or_focus_main_window(cx);
@@ -78,25 +81,33 @@ pub fn run_app(
                 });
 
                 cx.spawn(async move |cx: &mut AsyncApp| {
-                    while let Some(WatcherEvent::RuleFired {
-                        rule_name,
-                        trigger_label,
-                        action_label,
-                        timestamp,
-                        error,
-                    }) = ev_rx.recv().await
-                    {
-                        cx.update(|cx| {
-                            store_c.update(cx, |s, cx| {
-                                s.record_activity(
-                                    timestamp,
-                                    rule_name,
-                                    trigger_label,
-                                    action_label,
-                                    error,
-                                    cx,
-                                );
-                            });
+                    while let Some(ev) = ev_rx.recv().await {
+                        cx.update(|cx| match ev {
+                            WatcherEvent::RuleFired {
+                                rule_name,
+                                trigger_label,
+                                action_label,
+                                timestamp,
+                                error,
+                            } => {
+                                store_c.update(cx, |s, cx| {
+                                    s.record_activity(
+                                        timestamp,
+                                        rule_name,
+                                        trigger_label,
+                                        action_label,
+                                        error,
+                                        cx,
+                                    );
+                                });
+                            }
+                            WatcherEvent::WallpaperUpdated(palette) => {
+                                store_c.update(cx, |s, cx| {
+                                    s.wallpaper_palette = Some(palette);
+                                    s.wallpaper_error = None;
+                                    cx.notify();
+                                });
+                            }
                         });
                     }
                 })
@@ -155,6 +166,21 @@ pub fn run_app(
                                         });
                                     }
                                 }
+                            }
+                            TrayCmd::SyncWallpaper => {
+                                let active_win = cx.windows().into_iter().next();
+                                execute_action_async(
+                                    store_c.clone(),
+                                    active_win,
+                                    "Tray Action".to_string(),
+                                    "Wallpaper Sync".to_string(),
+                                    RgbAction::MatchWallpaper {
+                                        mode: WallpaperColorMode::Vibrant,
+                                        percent: 100,
+                                    },
+                                    DeviceTarget::All,
+                                    cx,
+                                );
                             }
                             TrayCmd::TurnOffAll => {
                                 let active_win = cx.windows().into_iter().next();

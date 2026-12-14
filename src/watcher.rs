@@ -7,6 +7,7 @@ use tokio::time::{Duration, interval};
 
 use crate::model::{Rule, Trigger};
 use crate::openrgb;
+use crate::wallpaper::{self, WallpaperPalette};
 
 const TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
 
@@ -20,6 +21,7 @@ fn should_dedup(event: &Trigger) -> bool {
             | Trigger::SessionActive
             | Trigger::Suspend
             | Trigger::Resume
+            | Trigger::WallpaperChanged
     )
 }
 
@@ -53,6 +55,7 @@ pub enum WatcherEvent {
         timestamp: String,
         error: Option<String>,
     },
+    WallpaperUpdated(WallpaperPalette),
 }
 
 // ── DBus proxies ──────────────────────────────────────────────────────────────
@@ -109,8 +112,10 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
     let tx4 = event_tx.clone();
     let r5 = rules.clone();
     let tx5 = event_tx.clone();
-    let r6 = rules;
-    let tx6 = event_tx;
+    let r6 = rules.clone();
+    let tx6 = event_tx.clone();
+    let r7 = rules;
+    let tx7 = event_tx;
 
     tokio::spawn(async move {
         if let Err(e) = screensaver_watcher(r1, tx1).await {
@@ -132,6 +137,7 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 
     tokio::spawn(process_watcher(r4, tx4));
     tokio::spawn(time_watcher(r5, tx5));
+    tokio::spawn(wallpaper_watcher(r7, tx7));
 
     tokio::spawn(async move {
         if let Err(e) = idle_watcher(r6, tx6).await {
@@ -203,6 +209,7 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::SessionActive, Trigger::SessionActive) => true,
         (Trigger::Suspend, Trigger::Suspend) => true,
         (Trigger::Resume, Trigger::Resume) => true,
+        (Trigger::WallpaperChanged, Trigger::WallpaperChanged) => true,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
             Trigger::ProcessStart { process_name: a },
@@ -539,6 +546,59 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
     }
 }
 
+// ── Wallpaper watcher (poll lightweight fingerprint every 1.5 s when active) ─
+
+async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
+    let mut prev_fingerprint: Option<String> = None;
+    let mut ticker = interval(Duration::from_millis(1500));
+    ticker.tick().await;
+
+    loop {
+        ticker.tick().await;
+
+        let has_wallpaper_rule = {
+            let Ok(guard) = rules.read() else { continue };
+            guard.iter().any(|r| {
+                r.enabled
+                    && r.triggers
+                        .iter()
+                        .any(|t| matches!(t, Trigger::WallpaperChanged))
+            })
+        };
+
+        if !has_wallpaper_rule {
+            prev_fingerprint = None;
+            continue;
+        }
+
+        let current_fp = tokio::task::spawn_blocking(wallpaper::detect_wallpaper_fingerprint)
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+
+        let Some(fp) = current_fp else {
+            continue;
+        };
+
+        match prev_fingerprint.as_deref() {
+            None => {
+                // Record baseline wallpaper without firing spuriously on startup/enabling.
+                prev_fingerprint = Some(fp);
+            }
+            Some(prev) if prev == fp => {}
+            Some(_) => {
+                prev_fingerprint = Some(fp);
+                if let Ok(Ok(palette)) =
+                    tokio::task::spawn_blocking(wallpaper::current_wallpaper_palette_fresh).await
+                {
+                    let _ = event_tx.send(WatcherEvent::WallpaperUpdated(palette));
+                }
+                evaluate_trigger(&Trigger::WallpaperChanged, &rules, &event_tx).await;
+            }
+        }
+    }
+}
+
 /// Inspect `/proc` and return the set of currently running process basenames.
 pub fn get_running_processes() -> HashSet<String> {
     let mut names = HashSet::new();
@@ -587,6 +647,14 @@ mod tests {
     fn triggers_match_all_variants() {
         assert!(triggers_match(&Trigger::SystemLock, &Trigger::SystemLock));
         assert!(!triggers_match(&Trigger::SystemLock, &Trigger::SystemUnlock));
+        assert!(triggers_match(
+            &Trigger::WallpaperChanged,
+            &Trigger::WallpaperChanged
+        ));
+        assert!(!triggers_match(
+            &Trigger::WallpaperChanged,
+            &Trigger::SystemUnlock
+        ));
         assert!(triggers_match(
             &Trigger::SessionIdle { seconds: 60 },
             &Trigger::SessionIdle { seconds: 60 }

@@ -19,19 +19,22 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
   - Create, edit, reorder priority (`▲` / `▼`), search, filter (`All` / `Active` / `Paused`), toggle, run immediately, and delete rules (with `AlertDialog` confirmation)
   - Built-in **ColorPicker** (palette grid, HSLA sliders, synced `#RRGGBB` hex input), curated LED presets, brightness scaling slider (`1–100%`), and live base → scaled LED output preview
   - Inline **Test Action** execution with spinner & real OpenRGB feedback
-- **Multi-trigger rules** (9 trigger types):
+- **Multi-trigger rules** (10 trigger types):
   - Screen lock / unlock (`org.freedesktop.ScreenSaver` + `systemd-logind`)
   - Process start / stop (polls `/proc`, with live running process scan in editor)
   - Session idle timeout / session active
   - System suspend / resume (`PrepareForSleep`)
   - Time of day (`HH:MM` with weekday selection)
+  - Desktop wallpaper changed (Waywallen / Wallpaper Engine, KDE Plasma, GNOME, Hyprland `swww`/`hyprpaper`, XFCE, Cinnamon, MATE, `feh`, `nitrogen`, or `OPENRGB_WALLPAPER`)
 - **Multiple RGB actions**:
   - Turn off LEDs
   - Set solid color + brightness scaling
+  - Per-zone independent RGB color assignments
+  - Match desktop wallpaper colors (**Vibrant**, **Dominant**, multi-zone **Palette**, or smooth animated **Color Flow** transitions across devices & zones) + brightness scaling
   - Load an OpenRGB profile
-- **Per-device targeting & direct hardware control** — target all devices or specific device indices, inspect detected hardware, test device colors/off directly, and apply saved profiles in one click
+- **Per-device targeting, Wallpaper Sync & direct hardware control** — target all devices or specific devices/zones, preview and one-click sync LEDs to your active desktop wallpaper, inspect detected hardware, test device/zone colors directly, and apply saved profiles in one click
 - **Live Activity Log & Toast Notifications** — chronological feed of automated rule fires, manual runs, and OpenRGB execution errors
-- **System tray** (`--tray`) — `QuitMode::Explicit` keeps the rules engine running in the background when the window is closed, with quick tray actions (`Show Window`, `Hide Window`, `Enable All Rules`, `Disable All Rules`, `Turn Off All LEDs`, `Quit`)
+- **System tray** (`--tray`) — `QuitMode::Explicit` keeps the rules engine running in the background when the window is closed, with quick tray actions (`Show Window`, `Hide Window`, `Enable All Rules`, `Disable All Rules`, `Sync LEDs to Wallpaper`, `Turn Off All LEDs`, `Quit`)
 - **Start on login** — manages `~/.config/autostart/openrgb-ruler.desktop`
 
 ## Requirements

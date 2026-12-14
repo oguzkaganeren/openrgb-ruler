@@ -5,8 +5,12 @@ use gpui_kit::{
 };
 
 use crate::app_state::{self, SharedRules};
-use crate::model::{DeviceTarget, RgbAction, RgbDevice, Rule, parse_hex_rgb, scale_rgb_brightness};
+use crate::model::{
+    DeviceTarget, RgbAction, RgbDevice, Rule, WallpaperColorMode, format_rgb_hex, parse_hex_rgb,
+    scale_rgb_brightness,
+};
 use crate::openrgb;
+use crate::wallpaper::{self, WallpaperPalette};
 use crate::watcher;
 
 pub const MAX_ACTIVITY_ENTRIES: usize = 200;
@@ -27,6 +31,9 @@ pub struct AppStore {
     pub openrgb_available: bool,
     pub hardware_refreshing: bool,
     pub hardware_generation: u64,
+    pub wallpaper_palette: Option<WallpaperPalette>,
+    pub wallpaper_error: Option<String>,
+    pub wallpaper_refreshing: bool,
     pub activity: Vec<ActivityEntry>,
     pub last_event_summary: String,
 }
@@ -45,6 +52,9 @@ impl AppStore {
             openrgb_available: openrgb::is_available(),
             hardware_refreshing: false,
             hardware_generation: 0,
+            wallpaper_palette: None,
+            wallpaper_error: None,
+            wallpaper_refreshing: false,
             activity: Vec::new(),
             last_event_summary: "Watchers active".to_string(),
         }
@@ -147,6 +157,104 @@ impl AppStore {
                 }
             }
             RgbAction::LoadProfile { .. } => {}
+            RgbAction::MatchWallpaper { mode, percent } => {
+                let Some(palette) = self.wallpaper_palette.clone() else {
+                    return;
+                };
+                let scale_hex = |hex: &str| {
+                    parse_hex_rgb(hex).map(|(r, g, b)| {
+                        let (sr, sg, sb) = if *percent >= 100 {
+                            (r, g, b)
+                        } else {
+                            scale_rgb_brightness(r, g, b, *percent)
+                        };
+                        format_rgb_hex(sr, sg, sb)
+                    })
+                };
+                match mode {
+                    WallpaperColorMode::Vibrant | WallpaperColorMode::Dominant => {
+                        let effective = scale_hex(palette.color_for_mode(*mode));
+                        if effective.is_some() {
+                            changed |= self.set_cached_target_hex(target, &effective);
+                        }
+                    }
+                    WallpaperColorMode::Palette | WallpaperColorMode::Flow => {
+                        let mut color_idx = 0usize;
+                        let mut next_hex = || {
+                            let h = scale_hex(palette.palette_color_at(color_idx));
+                            color_idx += 1;
+                            h
+                        };
+                        match target {
+                            DeviceTarget::All => {
+                                for dev in &mut self.devices {
+                                    let active_count = dev
+                                        .zones
+                                        .iter()
+                                        .filter(|z| z.leds_count > 0 || z.current_hex.is_some())
+                                        .count();
+                                    if active_count > 1 {
+                                        for z in &mut dev.zones {
+                                            if z.leds_count > 0 || z.current_hex.is_some() {
+                                                z.current_hex = next_hex();
+                                                changed = true;
+                                            }
+                                        }
+                                    } else {
+                                        let h = next_hex();
+                                        for z in &mut dev.zones {
+                                            if z.leds_count > 0 || z.current_hex.is_some() {
+                                                z.current_hex = h.clone();
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            DeviceTarget::Specific { ids, zones } => {
+                                for dev in &mut self.devices {
+                                    let whole = ids.contains(&dev.id);
+                                    if whole {
+                                        let active_count = dev
+                                            .zones
+                                            .iter()
+                                            .filter(|z| z.leds_count > 0 || z.current_hex.is_some())
+                                            .count();
+                                        if active_count > 1 {
+                                            for z in &mut dev.zones {
+                                                if z.leds_count > 0 || z.current_hex.is_some() {
+                                                    z.current_hex = next_hex();
+                                                    changed = true;
+                                                }
+                                            }
+                                        } else {
+                                            let h = next_hex();
+                                            for z in &mut dev.zones {
+                                                if z.leds_count > 0 || z.current_hex.is_some() {
+                                                    z.current_hex = h.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for z in &mut dev.zones {
+                                            let matched = zones.iter().any(|zt| {
+                                                zt.device_id == dev.id && zt.zone_id == z.id
+                                            });
+                                            if matched
+                                                && (z.leds_count > 0 || z.current_hex.is_some())
+                                            {
+                                                z.current_hex = next_hex();
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if changed {
             cx.notify();
@@ -237,6 +345,61 @@ pub fn refresh_hardware_async(
     .detach();
 }
 
+/// Trigger an asynchronous desktop wallpaper detection + palette extraction and update `AppStore`.
+pub fn refresh_wallpaper_async(
+    store: Entity<AppStore>,
+    window: Option<gpui_kit::AnyWindowHandle>,
+    notify_toast: bool,
+    cx: &mut App,
+) {
+    store.update(cx, |s, cx| {
+        s.wallpaper_refreshing = true;
+        cx.notify();
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = cx
+            .background_executor()
+            .spawn(async { wallpaper::current_wallpaper_palette_fresh() })
+            .await;
+
+        cx.update(|cx| {
+            let toast_info = match &res {
+                Ok(p) => Ok(format!(
+                    "Wallpaper detected: {} ({} colors)",
+                    p.source_label,
+                    p.colors.len()
+                )),
+                Err(e) => Err(e.clone()),
+            };
+
+            store.update(cx, |s, cx| {
+                s.wallpaper_refreshing = false;
+                match res {
+                    Ok(palette) => {
+                        s.wallpaper_palette = Some(palette);
+                        s.wallpaper_error = None;
+                    }
+                    Err(e) => {
+                        s.wallpaper_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+
+            if notify_toast {
+                if let Some(win) = window {
+                    let _ = win.update(cx, |_, window, cx| match toast_info {
+                        Ok(msg) => window.push_notification(Notification::success(msg), cx),
+                        Err(e) => window.push_notification(Notification::error(e), cx),
+                    });
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 /// Run an OpenRGB action on a background executor thread, log it in `AppStore`, and optionally push a toast.
 pub fn execute_action_async(
     store: Entity<AppStore>,
@@ -250,22 +413,33 @@ pub fn execute_action_async(
     let action_label = action.summary();
     let action_cache = action.clone();
     let target_cache = target.clone();
+    let is_wallpaper_action = matches!(action, RgbAction::MatchWallpaper { .. });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (timestamp, res) = cx
+        let (timestamp, res, refreshed_palette) = cx
             .background_executor()
             .spawn(async move {
                 let res = openrgb::execute_action(&action, &target);
+                let palette = if is_wallpaper_action && res.is_ok() {
+                    wallpaper::current_wallpaper_palette().ok()
+                } else {
+                    None
+                };
                 let timestamp = Local::now().format("%H:%M:%S").to_string();
-                (timestamp, res)
+                (timestamp, res, palette)
             })
             .await;
 
         cx.update(|cx| {
             let err_opt = res.as_ref().err().cloned();
             store.update(cx, |s, cx| {
+                if let Some(palette) = refreshed_palette {
+                    s.wallpaper_palette = Some(palette);
+                    s.wallpaper_error = None;
+                }
                 if res.is_ok() {
                     s.apply_cached_action_colors(&action_cache, &target_cache, cx);
+                    s.hardware_generation = s.hardware_generation.wrapping_add(1);
                 }
                 s.record_activity(
                     timestamp,

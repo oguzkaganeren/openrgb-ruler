@@ -23,14 +23,16 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::model::{
-    DeviceTarget, RgbAction, Rule, Trigger, ZoneColorAssignment, ZoneTarget, format_rgb_hex,
-    normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness, zone_display_label,
+    DeviceTarget, RgbAction, Rule, Trigger, WallpaperColorMode, ZoneColorAssignment, ZoneTarget,
+    format_rgb_hex, normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness,
+    zone_display_label,
 };
 use crate::openrgb;
 use crate::ui::state::{
     AppStore, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast, refresh_hardware_async,
-    sample_running_processes,
+    refresh_wallpaper_async, sample_running_processes,
 };
+use crate::wallpaper;
 
 const TRIGGER_TYPES: &[(usize, &str)] = &[
     (0, "System Lock"),
@@ -42,6 +44,7 @@ const TRIGGER_TYPES: &[(usize, &str)] = &[
     (5, "Session Active"),
     (6, "Suspend"),
     (7, "Resume"),
+    (9, "Wallpaper Changed"),
 ];
 
 const LED_PRESETS: &[(&str, &str)] = &[
@@ -92,6 +95,7 @@ pub struct RuleEditorView {
     action_tab: usize,
     color_hex: String,
     brightness: u8,
+    wallpaper_mode: WallpaperColorMode,
     selected_profile: String,
     zone_rows: Vec<EditorZoneRow>,
     next_zone_row_id: usize,
@@ -115,7 +119,26 @@ impl RuleEditorView {
         cx: &mut App,
     ) {
         let is_edit = existing.is_some();
-        let editor = cx.new(|cx| Self::new(store, existing, window, cx));
+        Self::open_sheet_internal(store, existing, is_edit, window, cx);
+    }
+
+    pub fn open_draft_in_sheet(
+        store: Entity<AppStore>,
+        draft: Rule,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::open_sheet_internal(store, Some(draft), false, window, cx);
+    }
+
+    fn open_sheet_internal(
+        store: Entity<AppStore>,
+        existing: Option<Rule>,
+        is_edit: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let editor = cx.new(|cx| Self::new(store, existing, is_edit, window, cx));
         let editor_for_footer = editor.clone();
         let editor_for_body = editor.clone();
         let initial_focus = Cell::new(true);
@@ -204,6 +227,7 @@ impl RuleEditorView {
     fn new(
         store: Entity<AppStore>,
         existing: Option<Rule>,
+        is_edit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -215,7 +239,11 @@ impl RuleEditorView {
             .as_ref()
             .map(|r| r.triggers.clone())
             .unwrap_or_default();
-        let editing_rule_id = existing.as_ref().map(|r| r.id.clone());
+        let editing_rule_id = if is_edit {
+            existing.as_ref().map(|r| r.id.clone())
+        } else {
+            None
+        };
         let editing_rule_enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
 
         let default_profile = store
@@ -225,29 +253,55 @@ impl RuleEditorView {
             .cloned()
             .unwrap_or_default();
 
-        let (action_tab, color_hex, brightness, selected_profile, initial_assignments) =
-            match existing.as_ref().map(|r| &r.action) {
-                Some(RgbAction::TurnOff) | None => {
-                    (0, "6366F1".to_string(), 100u8, default_profile, Vec::new())
-                }
-                Some(RgbAction::SetColor { hex, percent }) => (
-                    1,
-                    normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
-                    (*percent).clamp(1, 100),
-                    default_profile,
-                    Vec::new(),
-                ),
-                Some(RgbAction::SetZoneColors { assignments }) => (
-                    2,
-                    "6366F1".to_string(),
-                    100u8,
-                    default_profile,
-                    assignments.clone(),
-                ),
-                Some(RgbAction::LoadProfile { name }) => {
-                    (3, "6366F1".to_string(), 100u8, name.clone(), Vec::new())
-                }
-            };
+        let (
+            action_tab,
+            color_hex,
+            brightness,
+            wallpaper_mode,
+            selected_profile,
+            initial_assignments,
+        ) = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::TurnOff) | None => (
+                0,
+                "6366F1".to_string(),
+                100u8,
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::SetColor { hex, percent }) => (
+                1,
+                normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::SetZoneColors { assignments }) => (
+                2,
+                "6366F1".to_string(),
+                100u8,
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                assignments.clone(),
+            ),
+            Some(RgbAction::MatchWallpaper { mode, percent }) => (
+                3,
+                "6366F1".to_string(),
+                (*percent).clamp(1, 100),
+                *mode,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::LoadProfile { name }) => (
+                4,
+                "6366F1".to_string(),
+                100u8,
+                WallpaperColorMode::Vibrant,
+                name.clone(),
+                Vec::new(),
+            ),
+        };
 
         let (specific_devices, selected_device_ids, selected_zone_targets) =
             match existing.as_ref().map(|r| &r.device_target) {
@@ -338,6 +392,7 @@ impl RuleEditorView {
             action_tab,
             color_hex,
             brightness,
+            wallpaper_mode,
             selected_profile,
             zone_rows: Vec::new(),
             next_zone_row_id: 0,
@@ -507,6 +562,7 @@ impl RuleEditorView {
                     days,
                 }
             }
+            9 => Trigger::WallpaperChanged,
             _ => return,
         };
 
@@ -588,7 +644,11 @@ impl RuleEditorView {
                 }
                 Ok(RgbAction::SetZoneColors { assignments })
             }
-            3 => {
+            3 => Ok(RgbAction::MatchWallpaper {
+                mode: self.wallpaper_mode,
+                percent: self.brightness.clamp(1, 100),
+            }),
+            4 => {
                 let name = self.selected_profile.trim().to_string();
                 if name.is_empty() {
                     return Err(
@@ -603,7 +663,7 @@ impl RuleEditorView {
 
     fn build_target(&self) -> Result<DeviceTarget, String> {
         // Zone Colors carries explicit per-row targets; Load Profile applies a full OpenRGB profile.
-        if self.action_tab == 2 || self.action_tab == 3 || !self.specific_devices {
+        if self.action_tab == 2 || self.action_tab == 4 || !self.specific_devices {
             return Ok(DeviceTarget::All);
         }
         let mut ids: Vec<u32> = self.selected_device_ids.iter().copied().collect();
@@ -652,6 +712,7 @@ impl RuleEditorView {
         let action_label = action.summary();
         let action_cache = action.clone();
         let target_cache = target.clone();
+        let is_wallpaper_action = matches!(action, RgbAction::MatchWallpaper { .. });
         let rule_name = {
             let n = self.name_input.read(cx).value().trim().to_string();
             if n.is_empty() {
@@ -662,20 +723,30 @@ impl RuleEditorView {
         };
 
         cx.spawn(async move |this, cx| {
-            let (timestamp, res) = cx
+            let (timestamp, res, refreshed_palette) = cx
                 .background_executor()
                 .spawn(async move {
                     let res = openrgb::execute_action(&action, &target);
+                    let palette = if is_wallpaper_action && res.is_ok() {
+                        wallpaper::current_wallpaper_palette().ok()
+                    } else {
+                        None
+                    };
                     let timestamp = Local::now().format("%H:%M:%S").to_string();
-                    (timestamp, res)
+                    (timestamp, res, palette)
                 })
                 .await;
 
             cx.update(|cx| {
                 let err_opt = res.as_ref().err().cloned();
                 store.update(cx, |s, cx| {
+                    if let Some(palette) = refreshed_palette {
+                        s.wallpaper_palette = Some(palette);
+                        s.wallpaper_error = None;
+                    }
                     if res.is_ok() {
                         s.apply_cached_action_colors(&action_cache, &target_cache, cx);
+                        s.hardware_generation = s.hardware_generation.wrapping_add(1);
                     }
                     s.record_activity(
                         timestamp,
@@ -1048,6 +1119,30 @@ impl RuleEditorView {
                         ))),
                 )
             })
+            .when(self.selected_trigger_type == 9, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            Icon::new(IconName::Sparkles)
+                                .xsmall()
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Fires automatically whenever your desktop wallpaper or solid background color changes."),
+                        ),
+                )
+            })
             .child(
                 h_flex().justify_end().child(
                     Button::new("add-trigger-btn")
@@ -1068,6 +1163,9 @@ impl RuleEditorView {
         let profiles = store_snap.profiles.clone();
         let devices = store_snap.devices.clone();
         let refreshing = store_snap.hardware_refreshing;
+        let wp_palette = store_snap.wallpaper_palette.clone();
+        let wp_error = store_snap.wallpaper_error.clone();
+        let wp_refreshing = store_snap.wallpaper_refreshing;
 
         let base_hsla = hex_to_hsla(&self.color_hex);
         let scaled_hsla = hex_scaled_to_hsla(&self.color_hex, self.brightness);
@@ -1102,7 +1200,8 @@ impl RuleEditorView {
                     .child(Tab::new().label("Turn Off"))
                     .child(Tab::new().label("Set Color"))
                     .child(Tab::new().label("Zone Colors"))
-                    .child(Tab::new().label("Load Profile")),
+                    .child(Tab::new().label("Wallpaper"))
+                    .child(Tab::new().label("Profile")),
             )
             .when(self.action_tab == 0, |this| {
                 this.child(
@@ -1571,6 +1670,224 @@ impl RuleEditorView {
                 )
             })
             .when(self.action_tab == 3, |this| {
+                let active_mode = self.wallpaper_mode;
+                this.child(
+                    v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(match &wp_palette {
+                                                    Some(p) => format!("Current Wallpaper: {}", p.source_label),
+                                                    None => "Desktop Wallpaper Preview".to_string(),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(match (&wp_palette, &wp_error) {
+                                                    (Some(p), _) => format!(
+                                                        "Vibrant #{} · Dominant #{} · {} palette colors",
+                                                        p.vibrant,
+                                                        p.dominant,
+                                                        p.colors.len()
+                                                    ),
+                                                    (None, Some(err)) => err.clone(),
+                                                    (None, None) => "Detecting active desktop wallpaper...".to_string(),
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("ed-refresh-wp")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Refresh")
+                                        .loading(wp_refreshing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            refresh_wallpaper_async(
+                                                this.store.clone(),
+                                                Some(window.window_handle()),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when_some(wp_palette.clone(), |this, palette| {
+                            let preview_hexes: Vec<String> = match active_mode {
+                                WallpaperColorMode::Vibrant => vec![palette.vibrant.clone()],
+                                WallpaperColorMode::Dominant => vec![palette.dominant.clone()],
+                                WallpaperColorMode::Palette | WallpaperColorMode::Flow => {
+                                    palette.colors.clone()
+                                }
+                            };
+                            this.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .children(preview_hexes.into_iter().enumerate().map(
+                                        |(idx, hex)| {
+                                            let swatch_hsla = hex_to_hsla(&hex);
+                                            h_flex()
+                                                .id(("ed-wp-swatch", idx))
+                                                .gap_1p5()
+                                                .items_center()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(theme.radius_tokens().md)
+                                                .bg(theme.secondary.opacity(0.45))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(
+                                                    div()
+                                                        .size(px(14.))
+                                                        .rounded_full()
+                                                        .bg(swatch_hsla)
+                                                        .border_1()
+                                                        .border_color(theme.border),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .child(format!("#{hex}")),
+                                                )
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Color Extraction Mode"),
+                                )
+                                .child(v_flex().gap_1p5().children(
+                                    [
+                                        [
+                                            (
+                                                WallpaperColorMode::Vibrant,
+                                                "Vibrant",
+                                                "Best vivid accent color",
+                                            ),
+                                            (
+                                                WallpaperColorMode::Dominant,
+                                                "Dominant",
+                                                "Main background hue",
+                                            ),
+                                        ],
+                                        [
+                                            (
+                                                WallpaperColorMode::Palette,
+                                                "Palette",
+                                                "Spread colors across zones",
+                                            ),
+                                            (
+                                                WallpaperColorMode::Flow,
+                                                "Color Flow",
+                                                "Smooth live color transition",
+                                            ),
+                                        ],
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(row_idx, row)| {
+                                        h_flex().gap_1p5().children(row.into_iter().enumerate().map(
+                                            |(col_idx, (mode, title, desc))| {
+                                                let selected = active_mode == mode;
+                                                v_flex()
+                                                    .id(("ed-wp-mode", row_idx * 2 + col_idx))
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .gap_0p5()
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .rounded(theme.radius_tokens().md)
+                                                    .bg(if selected {
+                                                        theme.primary.opacity(0.14)
+                                                    } else {
+                                                        theme.secondary.opacity(0.24)
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.wallpaper_mode = mode;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(theme.foreground)
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(desc),
+                                                    )
+                                            },
+                                        ))
+                                    }),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Brightness Scaling"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("{}%", self.brightness)),
+                                        ),
+                                )
+                                .child(Slider::new(&self.brightness_slider)),
+                        ),
+                )
+            })
+            .when(self.action_tab == 4, |this| {
                 this.child(
                     v_flex()
                         .gap_2()
@@ -1852,7 +2169,8 @@ impl RuleEditorView {
 impl Render for RuleEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let show_target_section = self.action_tab == 0 || self.action_tab == 1;
+        let show_target_section =
+            self.action_tab == 0 || self.action_tab == 1 || self.action_tab == 3;
         v_flex()
             .id("rule-editor-scroll")
             .size_full()
