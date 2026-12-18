@@ -23,9 +23,9 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::model::{
-    DeviceTarget, RgbAction, Rule, Trigger, WallpaperColorMode, ZoneColorAssignment, ZoneTarget,
-    format_rgb_hex, normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness,
-    zone_display_label,
+    DeviceTarget, ProcessMatchMode, RgbAction, Rule, RuleCondition, Trigger, WallpaperColorMode,
+    ZoneColorAssignment, ZoneTarget, format_rgb_hex, normalize_hex, parse_hex_rgb,
+    parse_time_hhmm, scale_rgb_brightness, zone_display_label,
 };
 use crate::openrgb;
 use crate::ui::state::{
@@ -89,6 +89,7 @@ pub struct RuleEditorView {
 
     triggers: Vec<Trigger>,
     selected_trigger_type: usize,
+    process_match_mode: ProcessMatchMode,
     running_processes: Vec<String>,
     selected_days: [bool; 7],
 
@@ -102,7 +103,21 @@ pub struct RuleEditorView {
 
     specific_devices: bool,
     selected_device_ids: HashSet<u32>,
-    selected_zone_targets: HashSet<ZoneTarget>,
+    selected_zone_targets: HashSet<(u32, u32)>,
+
+    conditions: Vec<RuleCondition>,
+    cond_type: usize,
+    cond_start_input: Entity<InputState>,
+    cond_end_input: Entity<InputState>,
+    cond_locked: bool,
+    cond_proc_input: Entity<InputState>,
+    cond_proc_running: bool,
+    cond_proc_mode: ProcessMatchMode,
+
+    stop_on_match: bool,
+    run_on_startup: bool,
+    delay_input: Entity<InputState>,
+    cooldown_input: Entity<InputState>,
 
     error_message: Option<String>,
     info_message: Option<String>,
@@ -301,17 +316,34 @@ impl RuleEditorView {
                 name.clone(),
                 Vec::new(),
             ),
+            Some(RgbAction::RestorePrevious) => (
+                5,
+                "6366F1".to_string(),
+                100u8,
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
         };
 
         let (specific_devices, selected_device_ids, selected_zone_targets) =
             match existing.as_ref().map(|r| &r.device_target) {
-                Some(DeviceTarget::Specific { ids, zones }) => (
+                Some(DeviceTarget::Specific { ids, zones, .. }) => (
                     true,
                     ids.iter().copied().collect(),
-                    zones.iter().cloned().collect(),
+                    zones.iter().map(|z| (z.device_id, z.zone_id)).collect(),
                 ),
                 _ => (false, HashSet::new(), HashSet::new()),
             };
+
+        let initial_conditions = existing
+            .as_ref()
+            .map(|r| r.conditions.clone())
+            .unwrap_or_default();
+        let initial_stop_on_match = existing.as_ref().is_some_and(|r| r.stop_on_match);
+        let initial_run_on_startup = existing.as_ref().is_some_and(|r| r.run_on_startup);
+        let initial_delay = existing.as_ref().map(|r| r.delay_secs).unwrap_or(0);
+        let initial_cooldown = existing.as_ref().map(|r| r.cooldown_secs).unwrap_or(0);
 
         let name_input = cx.new(|cx| {
             let s = InputState::new(window, cx)
@@ -322,7 +354,30 @@ impl RuleEditorView {
                 s.default_value(initial_name)
             }
         });
-        let process_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. steam, obs"));
+        let process_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. steam, obs, Game.exe"));
+        let cond_start_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("22:00")
+                .default_value("22:00")
+        });
+        let cond_end_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("07:00")
+                .default_value("07:00")
+        });
+        let cond_proc_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. steam, Game.exe"));
+        let delay_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0")
+                .default_value(initial_delay.to_string())
+        });
+        let cooldown_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0")
+                .default_value(initial_cooldown.to_string())
+        });
         let idle_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("60")
@@ -387,6 +442,7 @@ impl RuleEditorView {
             brightness_slider,
             triggers: initial_triggers,
             selected_trigger_type: 0,
+            process_match_mode: ProcessMatchMode::Exact,
             running_processes: sample_running_processes(),
             selected_days: [false; 7],
             action_tab,
@@ -399,6 +455,18 @@ impl RuleEditorView {
             specific_devices,
             selected_device_ids,
             selected_zone_targets,
+            conditions: initial_conditions,
+            cond_type: 0,
+            cond_start_input,
+            cond_end_input,
+            cond_locked: false,
+            cond_proc_input,
+            cond_proc_running: false,
+            cond_proc_mode: ProcessMatchMode::Exact,
+            stop_on_match: initial_stop_on_match,
+            run_on_startup: initial_run_on_startup,
+            delay_input,
+            cooldown_input,
             error_message: None,
             info_message: None,
             testing_action: false,
@@ -509,7 +577,10 @@ impl RuleEditorView {
                     cx.notify();
                     return;
                 }
-                Trigger::ProcessStart { process_name: name }
+                Trigger::ProcessStart {
+                    process_name: name,
+                    match_mode: self.process_match_mode,
+                }
             }
             3 => {
                 let name = self.process_input.read(cx).value().trim().to_string();
@@ -518,7 +589,10 @@ impl RuleEditorView {
                     cx.notify();
                     return;
                 }
-                Trigger::ProcessStop { process_name: name }
+                Trigger::ProcessStop {
+                    process_name: name,
+                    match_mode: self.process_match_mode,
+                }
             }
             4 => {
                 let raw = self.idle_input.read(cx).value().to_string();
@@ -607,7 +681,7 @@ impl RuleEditorView {
         cx.notify();
     }
 
-    fn build_action(&self) -> Result<RgbAction, String> {
+    fn build_action(&self, cx: &Context<Self>) -> Result<RgbAction, String> {
         match self.action_tab {
             0 => Ok(RgbAction::TurnOff),
             1 => {
@@ -625,6 +699,7 @@ impl RuleEditorView {
                             .into(),
                     );
                 }
+                let known_devices = self.store.read(cx).devices.clone();
                 let mut assignments = Vec::with_capacity(self.zone_rows.len());
                 for row in &self.zone_rows {
                     let hex = if row.turn_off {
@@ -634,12 +709,20 @@ impl RuleEditorView {
                             format!("Invalid hex color \"{}\" on device #{}", row.hex, row.device_id)
                         })?
                     };
+                    let dev = known_devices.iter().find(|d| d.id == row.device_id);
+                    let device_name = dev.map(|d| d.name.clone());
+                    let zone_name = row.zone_id.and_then(|zid| {
+                        dev.and_then(|d| d.zones.iter().find(|z| z.id == zid))
+                            .map(|z| z.name.clone())
+                    });
                     assignments.push(ZoneColorAssignment {
                         device_id: row.device_id,
                         zone_id: row.zone_id,
                         hex,
                         percent: row.percent.clamp(1, 100),
                         turn_off: row.turn_off,
+                        device_name,
+                        zone_name,
                     });
                 }
                 Ok(RgbAction::SetZoneColors { assignments })
@@ -657,22 +740,42 @@ impl RuleEditorView {
                 }
                 Ok(RgbAction::LoadProfile { name })
             }
+            5 => Ok(RgbAction::RestorePrevious),
             _ => Err("Unknown action type selected.".into()),
         }
     }
 
-    fn build_target(&self) -> Result<DeviceTarget, String> {
-        // Zone Colors carries explicit per-row targets; Load Profile applies a full OpenRGB profile.
-        if self.action_tab == 2 || self.action_tab == 4 || !self.specific_devices {
+    fn build_target(&self, cx: &Context<Self>) -> Result<DeviceTarget, String> {
+        // Zone Colors carries explicit per-row targets; Load Profile and Restore apply globally.
+        if self.action_tab == 2
+            || self.action_tab == 4
+            || self.action_tab == 5
+            || !self.specific_devices
+        {
             return Ok(DeviceTarget::All);
         }
+        let known_devices = self.store.read(cx).devices.clone();
         let mut ids: Vec<u32> = self.selected_device_ids.iter().copied().collect();
         ids.sort_unstable();
+        let device_names: Vec<String> = ids
+            .iter()
+            .filter_map(|id| {
+                known_devices
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .map(|d| d.name.clone())
+            })
+            .collect();
+        let paired_names = if device_names.len() == ids.len() {
+            device_names
+        } else {
+            Vec::new()
+        };
         let mut zones: Vec<ZoneTarget> = self
             .selected_zone_targets
             .iter()
-            .filter(|z| !self.selected_device_ids.contains(&z.device_id))
-            .cloned()
+            .filter(|(dev_id, _)| !self.selected_device_ids.contains(dev_id))
+            .map(|&(dev_id, zone_id)| ZoneTarget::from_known(dev_id, zone_id, &known_devices))
             .collect();
         zones.sort();
         if ids.is_empty() && zones.is_empty() {
@@ -680,14 +783,58 @@ impl RuleEditorView {
                 "Select at least one target device or RGB zone, or switch to All Devices.".into(),
             );
         }
-        Ok(DeviceTarget::Specific { ids, zones })
+        Ok(DeviceTarget::Specific {
+            ids,
+            zones,
+            device_names: paired_names,
+        })
+    }
+
+    fn add_condition(&mut self, cx: &mut Context<Self>) {
+        self.error_message = None;
+        let cond = match self.cond_type {
+            0 => {
+                let Some(start) = parse_time_hhmm(&self.cond_start_input.read(cx).value()) else {
+                    self.error_message = Some("Condition start time must be HH:MM (24-hour).".into());
+                    cx.notify();
+                    return;
+                };
+                let Some(end) = parse_time_hhmm(&self.cond_end_input.read(cx).value()) else {
+                    self.error_message = Some("Condition end time must be HH:MM (24-hour).".into());
+                    cx.notify();
+                    return;
+                };
+                RuleCondition::TimeRange { start, end }
+            }
+            1 => RuleCondition::SessionLocked {
+                locked: self.cond_locked,
+            },
+            2 => {
+                let name = self.cond_proc_input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    self.error_message = Some("Enter a process name for the condition.".into());
+                    cx.notify();
+                    return;
+                }
+                RuleCondition::ProcessRunning {
+                    process_name: name,
+                    running: self.cond_proc_running,
+                    match_mode: self.cond_proc_mode,
+                }
+            }
+            _ => return,
+        };
+        if !self.conditions.contains(&cond) {
+            self.conditions.push(cond);
+        }
+        cx.notify();
     }
 
     fn run_test_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.error_message = None;
         self.info_message = None;
 
-        let action = match self.build_action() {
+        let action = match self.build_action(cx) {
             Ok(a) => a,
             Err(e) => {
                 self.error_message = Some(e);
@@ -695,7 +842,7 @@ impl RuleEditorView {
                 return;
             }
         };
-        let target = match self.build_target() {
+        let target = match self.build_target(cx) {
             Ok(t) => t,
             Err(e) => {
                 self.error_message = Some(e);
@@ -795,7 +942,7 @@ impl RuleEditorView {
             return;
         }
 
-        let action = match self.build_action() {
+        let action = match self.build_action(cx) {
             Ok(a) => a,
             Err(e) => {
                 self.error_message = Some(e);
@@ -804,12 +951,41 @@ impl RuleEditorView {
             }
         };
 
-        let device_target = match self.build_target() {
+        let device_target = match self.build_target(cx) {
             Ok(t) => t,
             Err(e) => {
                 self.error_message = Some(e);
                 cx.notify();
                 return;
+            }
+        };
+
+        let delay_raw = self.delay_input.read(cx).value().trim().to_string();
+        let delay_secs = if delay_raw.is_empty() {
+            0
+        } else {
+            match delay_raw.parse::<u64>() {
+                Ok(v) if v <= 3600 => v,
+                _ => {
+                    self.error_message = Some("Delay must be between 0 and 3600 seconds.".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let cooldown_raw = self.cooldown_input.read(cx).value().trim().to_string();
+        let cooldown_secs = if cooldown_raw.is_empty() {
+            0
+        } else {
+            match cooldown_raw.parse::<u64>() {
+                Ok(v) if v <= 86400 => v,
+                _ => {
+                    self.error_message =
+                        Some("Cooldown must be between 0 and 86400 seconds.".into());
+                    cx.notify();
+                    return;
+                }
             }
         };
 
@@ -825,6 +1001,11 @@ impl RuleEditorView {
             triggers: self.triggers.clone(),
             action,
             device_target,
+            conditions: self.conditions.clone(),
+            stop_on_match: self.stop_on_match,
+            run_on_startup: self.run_on_startup,
+            delay_secs,
+            cooldown_secs,
         };
 
         let rules_handle = self.store.read(cx).rules.clone();
@@ -977,6 +1158,31 @@ impl RuleEditorView {
                                                 this.running_processes = sample_running_processes();
                                                 cx.notify();
                                             })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Match:"),
+                                    )
+                                    .child(
+                                        TabBar::new("proc-match-mode")
+                                            .segmented()
+                                            .xsmall()
+                                            .selected_index(self.process_match_mode.index())
+                                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                                this.process_match_mode =
+                                                    ProcessMatchMode::from_index(*ix);
+                                                cx.notify();
+                                            }))
+                                            .child(Tab::new().label("Exact"))
+                                            .child(Tab::new().label("Ignore Case"))
+                                            .child(Tab::new().label("Contains")),
                                     ),
                             )
                             .when(!self.running_processes.is_empty(), |this| {
@@ -1201,7 +1407,8 @@ impl RuleEditorView {
                     .child(Tab::new().label("Set Color"))
                     .child(Tab::new().label("Zone Colors"))
                     .child(Tab::new().label("Wallpaper"))
-                    .child(Tab::new().label("Profile")),
+                    .child(Tab::new().label("Profile"))
+                    .child(Tab::new().label("Restore")),
             )
             .when(self.action_tab == 0, |this| {
                 this.child(
@@ -1976,6 +2183,29 @@ impl RuleEditorView {
                         })),
                 )
             })
+            .when(self.action_tab == 5, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_center()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            Icon::new(IconName::RefreshCw)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Restores the controller modes and LED colors captured right before the previous action ran (requires OpenRGB SDK server)."),
+                        ),
+                )
+            })
     }
 
     fn render_devices_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2058,7 +2288,7 @@ impl RuleEditorView {
                                 && self
                                     .selected_zone_targets
                                     .iter()
-                                    .any(|z| z.device_id == dev_id);
+                                    .any(|(d, _)| *d == dev_id);
                             let all_zone_ids: Vec<u32> = dev.zones.iter().map(|z| z.id).collect();
 
                             v_flex()
@@ -2091,7 +2321,7 @@ impl RuleEditorView {
                                                         if *next {
                                                             this.selected_device_ids.insert(dev_id);
                                                             this.selected_zone_targets
-                                                                .retain(|z| z.device_id != dev_id);
+                                                                .retain(|(d, _)| *d != dev_id);
                                                         } else {
                                                             this.selected_device_ids
                                                                 .remove(&dev_id);
@@ -2113,10 +2343,7 @@ impl RuleEditorView {
                                         h_flex().pl_6().flex_wrap().gap_1p5().children(
                                             dev.zones.into_iter().map(|z| {
                                                 let zid = z.id;
-                                                let zt = ZoneTarget {
-                                                    device_id: dev_id,
-                                                    zone_id: zid,
-                                                };
+                                                let zt = (dev_id, zid);
                                                 let z_checked = whole_checked
                                                     || self.selected_zone_targets.contains(&zt);
                                                 let sibling_zones = all_zone_ids.clone();
@@ -2132,12 +2359,8 @@ impl RuleEditorView {
                                                         this.selected_device_ids.remove(&dev_id);
                                                         for other in &sibling_zones {
                                                             if *other != zid {
-                                                                this.selected_zone_targets.insert(
-                                                                    ZoneTarget {
-                                                                        device_id: dev_id,
-                                                                        zone_id: *other,
-                                                                    },
-                                                                );
+                                                                this.selected_zone_targets
+                                                                    .insert((dev_id, *other));
                                                             }
                                                         }
                                                     } else if this
@@ -2146,8 +2369,7 @@ impl RuleEditorView {
                                                     {
                                                         this.selected_zone_targets.remove(&zt);
                                                     } else {
-                                                        this.selected_zone_targets
-                                                            .insert(zt.clone());
+                                                        this.selected_zone_targets.insert(zt);
                                                     }
                                                     cx.notify();
                                                 }));
@@ -2161,6 +2383,29 @@ impl RuleEditorView {
                                     )
                                 })
                         })),
+                )
+            })
+            .when(self.action_tab == 5, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_center()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            Icon::new(IconName::RefreshCw)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Restores the controller modes and LED colors captured right before the previous action ran (requires OpenRGB SDK server)."),
+                        ),
                 )
             })
     }
@@ -2226,5 +2471,238 @@ impl Render for RuleEditorView {
             .when(show_target_section, |this| {
                 this.child(self.render_devices_section(cx))
             })
+            .child(self.render_options_section(cx))
+    }
+}
+
+impl RuleEditorView {
+    fn render_options_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded(theme.radius_tokens().lg)
+            .bg(theme.secondary.opacity(0.35))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child("CONDITIONS & OPTIONS"),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded(theme.radius_tokens().md)
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("Guard conditions (all must match)"),
+                    )
+                    .when(!self.conditions.is_empty(), |this| {
+                        this.child(h_flex().flex_wrap().gap_1p5().children(
+                            self.conditions.iter().enumerate().map(|(idx, cond)| {
+                                Tag::secondary().small().child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(cond.label())
+                                        .child(
+                                            Button::new(("rm-cond", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if idx < this.conditions.len() {
+                                                        this.conditions.remove(idx);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                            }),
+                        ))
+                    })
+                    .child(
+                        TabBar::new("cond-type-tabs")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(self.cond_type)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.cond_type = *ix;
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Time Range"))
+                            .child(Tab::new().label("Session Lock"))
+                            .child(Tab::new().label("Process")),
+                    )
+                    .when(self.cond_type == 0, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(86.)).child(Input::new(&self.cond_start_input).small()))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child("to"))
+                                .child(div().w(px(86.)).child(Input::new(&self.cond_end_input).small()))
+                                .child(
+                                    Button::new("add-cond-time")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("Add")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.add_condition(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.cond_type == 1, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    TabBar::new("cond-lock-state")
+                                        .segmented()
+                                        .xsmall()
+                                        .selected_index(usize::from(self.cond_locked))
+                                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                            this.cond_locked = *ix == 1;
+                                            cx.notify();
+                                        }))
+                                        .child(Tab::new().label("Unlocked"))
+                                        .child(Tab::new().label("Locked")),
+                                )
+                                .child(
+                                    Button::new("add-cond-lock")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("Add")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.add_condition(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.cond_type == 2, |this| {
+                        this.child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.cond_proc_input).small()),
+                                        )
+                                        .child(
+                                            Button::new("add-cond-proc")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label("Add")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_condition(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            TabBar::new("cond-proc-state")
+                                                .segmented()
+                                                .xsmall()
+                                                .selected_index(usize::from(self.cond_proc_running))
+                                                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                                    this.cond_proc_running = *ix == 1;
+                                                    cx.notify();
+                                                }))
+                                                .child(Tab::new().label("Not running"))
+                                                .child(Tab::new().label("Running")),
+                                        )
+                                        .child(
+                                            TabBar::new("cond-proc-mode")
+                                                .segmented()
+                                                .xsmall()
+                                                .selected_index(self.cond_proc_mode.index())
+                                                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                                    this.cond_proc_mode =
+                                                        ProcessMatchMode::from_index(*ix);
+                                                    cx.notify();
+                                                }))
+                                                .child(Tab::new().label("Exact"))
+                                                .child(Tab::new().label("Ignore Case"))
+                                                .child(Tab::new().label("Contains")),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        Checkbox::new("opt-run-on-startup")
+                            .checked(self.run_on_startup)
+                            .label("Apply on startup if active")
+                            .on_change(cx.listener(|this, next: &bool, _, cx| {
+                                this.run_on_startup = *next;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("opt-stop-on-match")
+                            .checked(self.stop_on_match)
+                            .label("Stop matching later rules")
+                            .on_change(cx.listener(|this, next: &bool, _, cx| {
+                                this.stop_on_match = *next;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Delay (s):"),
+                            )
+                            .child(div().w(px(76.)).child(Input::new(&self.delay_input).small())),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Cooldown (s):"),
+                            )
+                            .child(div().w(px(76.)).child(Input::new(&self.cooldown_input).small())),
+                    ),
+            )
     }
 }

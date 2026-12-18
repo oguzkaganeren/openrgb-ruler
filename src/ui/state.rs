@@ -156,7 +156,7 @@ impl AppStore {
                     }
                 }
             }
-            RgbAction::LoadProfile { .. } => {}
+            RgbAction::LoadProfile { .. } | RgbAction::RestorePrevious => {}
             RgbAction::MatchWallpaper { mode, percent } => {
                 let Some(palette) = self.wallpaper_palette.clone() else {
                     return;
@@ -211,7 +211,7 @@ impl AppStore {
                                     }
                                 }
                             }
-                            DeviceTarget::Specific { ids, zones } => {
+                            DeviceTarget::Specific { ids, zones, .. } => {
                                 for dev in &mut self.devices {
                                     let whole = ids.contains(&dev.id);
                                     if whole {
@@ -274,7 +274,7 @@ impl AppStore {
                     }
                 }
             }
-            DeviceTarget::Specific { ids, zones } => {
+            DeviceTarget::Specific { ids, zones, .. } => {
                 for dev in &mut self.devices {
                     let whole = ids.contains(&dev.id);
                     for z in &mut dev.zones {

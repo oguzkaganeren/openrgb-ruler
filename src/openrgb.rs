@@ -262,10 +262,75 @@ pub fn refresh_profiles() -> Result<Vec<String>, String> {
 
 // ── Persistent SDK Backend + Managed Server ──────────────────────────────────
 
+#[derive(Clone, Debug)]
+struct ControllerSnapshot {
+    device_id: u32,
+    device_name: String,
+    active_mode: i32,
+    mode: Option<SdkMode>,
+    led_colors: Vec<[u8; 4]>,
+}
+
+fn capture_all_snapshots_sdk(client: &mut SdkClient) -> Result<Vec<ControllerSnapshot>, SdkError> {
+    let count = client.request_controller_count()?;
+    let mut snaps = Vec::with_capacity(count as usize);
+    for id in 0..count {
+        let ctrl = client.request_controller_data(id)?;
+        let mode = ctrl
+            .active_mode
+            .try_into()
+            .ok()
+            .and_then(|idx: usize| ctrl.modes.get(idx).cloned());
+        snaps.push(ControllerSnapshot {
+            device_id: id,
+            device_name: ctrl.name,
+            active_mode: ctrl.active_mode,
+            mode,
+            led_colors: ctrl.led_colors,
+        });
+    }
+    Ok(snaps)
+}
+
+fn restore_snapshots_sdk(
+    client: &mut SdkClient,
+    snapshots: &[ControllerSnapshot],
+) -> Result<(), SdkError> {
+    let count = client.request_controller_count()?;
+    let mut current_names = Vec::with_capacity(count as usize);
+    for id in 0..count {
+        let ctrl = client.request_controller_data(id)?;
+        current_names.push((id, ctrl.name));
+    }
+
+    for snap in snapshots {
+        let Some(target_id) =
+            resolve_device_index(&current_names, snap.device_id, Some(&snap.device_name))
+        else {
+            continue;
+        };
+        if let Some(ref mode) = snap.mode {
+            client.update_mode(target_id, snap.active_mode, mode)?;
+        }
+        if !snap.led_colors.is_empty() {
+            let needs_per_led = snap
+                .mode
+                .as_ref()
+                .is_none_or(|m| m.color_mode == MODE_COLORS_PER_LED || (m.flags & MODE_FLAG_HAS_PER_LED_COLOR != 0));
+            if needs_per_led {
+                client.update_leds_slice(target_id, &snap.led_colors)?;
+            }
+        }
+    }
+    client.flush()?;
+    Ok(())
+}
+
 struct OpenRgbBackend {
     client: Option<SdkClient>,
     managed_server: Option<Child>,
     initial_discovery_done: bool,
+    last_snapshot: Option<Vec<ControllerSnapshot>>,
 }
 
 impl OpenRgbBackend {
@@ -274,6 +339,7 @@ impl OpenRgbBackend {
             client: None,
             managed_server: None,
             initial_discovery_done: false,
+            last_snapshot: None,
         }
     }
 
@@ -458,6 +524,14 @@ impl OpenRgbBackend {
         target: &DeviceTarget,
         force_mode_update: bool,
     ) -> Result<(), String> {
+        if matches!(action, RgbAction::RestorePrevious) {
+            let Some(snapshots) = self.last_snapshot.clone() else {
+                return Err("No previous RGB state captured yet".into());
+            };
+            let res = self.with_reconnect(|client| restore_snapshots_sdk(client, &snapshots));
+            return res;
+        }
+
         // Validate hex colors before touching the wire
         let parsed_color = match action {
             RgbAction::SetColor { hex, percent } => {
@@ -491,7 +565,14 @@ impl OpenRgbBackend {
                             scale_rgb_brightness(r, g, b, a.percent)
                         }
                     };
-                    resolved.push((a.device_id, a.zone_id, rgb, a.turn_off));
+                    resolved.push((
+                        a.device_id,
+                        a.zone_id,
+                        a.device_name.clone(),
+                        a.zone_name.clone(),
+                        rgb,
+                        a.turn_off,
+                    ));
                 }
                 Some(resolved)
             }
@@ -504,7 +585,14 @@ impl OpenRgbBackend {
         };
 
         let saved_sizes = config::load_zone_sizes();
-        self.with_reconnect(|client| match action {
+        let mut captured_snapshot: Option<Vec<ControllerSnapshot>> = None;
+        let result = self.with_reconnect(|client| {
+            if captured_snapshot.is_none() {
+                if let Ok(snaps) = capture_all_snapshots_sdk(client) {
+                    captured_snapshot = Some(snaps);
+                }
+            }
+            match action {
             RgbAction::LoadProfile { name } => {
                 let requested = name.trim();
                 if requested.is_empty() {
@@ -592,23 +680,50 @@ impl OpenRgbBackend {
                 client.flush()?;
                 Ok(())
             }
+            RgbAction::RestorePrevious => unreachable!("handled above"),
             RgbAction::SetZoneColors { .. } => {
                 let items = parsed_zone_assignments.as_ref().expect("validated above");
                 let count = client.request_controller_count()?;
+                let needs_name_lookup = items
+                    .iter()
+                    .any(|(_, _, dev_name, zone_name, _, _)| {
+                        dev_name.is_some() || zone_name.is_some()
+                    });
+                let controller_names: Vec<(u32, String)> = if needs_name_lookup {
+                    let mut list = Vec::with_capacity(count as usize);
+                    for id in 0..count {
+                        let ctrl = client.request_controller_data(id)?;
+                        list.push((id, ctrl.name));
+                    }
+                    list
+                } else {
+                    Vec::new()
+                };
 
-                // Group assignments by device_id so we query controller data and sync mode once per device.
-                let mut grouped: BTreeMap<u32, Vec<(Option<u32>, (u8, u8, u8), bool)>> =
-                    BTreeMap::new();
-                for &(dev_id, zone_id, rgb, turn_off) in items {
-                    if dev_id >= count {
+                // Group assignments by resolved device_id so we query controller data and sync mode once per device.
+                let mut grouped: BTreeMap<
+                    u32,
+                    Vec<(Option<u32>, Option<&str>, (u8, u8, u8), bool)>,
+                > = BTreeMap::new();
+                for (dev_id, zone_id, dev_name, zone_name, rgb, turn_off) in items {
+                    let resolved_dev = if needs_name_lookup {
+                        resolve_device_index(&controller_names, *dev_id, dev_name.as_deref())
+                    } else if *dev_id < count {
+                        Some(*dev_id)
+                    } else {
+                        None
+                    };
+                    let Some(resolved_dev) = resolved_dev else {
                         return Err(SdkError::Logical(format!(
                             "Target device #{dev_id} not found (OpenRGB reports {count} device(s))"
                         )));
-                    }
-                    grouped
-                        .entry(dev_id)
-                        .or_default()
-                        .push((zone_id, rgb, turn_off));
+                    };
+                    grouped.entry(resolved_dev).or_default().push((
+                        *zone_id,
+                        zone_name.as_deref(),
+                        *rgb,
+                        *turn_off,
+                    ));
                 }
 
                 let single_item = items.len() == 1;
@@ -616,7 +731,7 @@ impl OpenRgbBackend {
                     let ctrl = client.request_controller_data(dev_id)?;
                     let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, &saved_sizes)?;
                     let mut mode_synced = false;
-                    for (zone_opt, (r, g, b), turn_off) in entries {
+                    for (zone_opt, zone_name, (r, g, b), turn_off) in entries {
                         match zone_opt {
                             None => {
                                 if turn_off {
@@ -635,11 +750,13 @@ impl OpenRgbBackend {
                                 mode_synced = true;
                             }
                             Some(zone_id) => {
+                                let resolved_zone =
+                                    resolve_zone_index(&ctrl, zone_id, zone_name);
                                 apply_zone_color(
                                     client,
                                     dev_id,
                                     &ctrl,
-                                    zone_id,
+                                    resolved_zone,
                                     r,
                                     g,
                                     b,
@@ -667,7 +784,14 @@ impl OpenRgbBackend {
                     &saved_sizes,
                 )
             }
-        })
+            }
+        });
+        if result.is_ok() {
+            if let Some(snaps) = captured_snapshot {
+                self.last_snapshot = Some(snaps);
+            }
+        }
+        result
     }
 }
 
@@ -1093,9 +1217,21 @@ fn start_wallpaper_flow(
         let mut guard = backend()
             .lock()
             .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
-        match guard.with_reconnect(|client| {
+        let mut flow_snapshot: Option<Vec<ControllerSnapshot>> = None;
+        let flow_res = guard.with_reconnect(|client| {
+            if flow_snapshot.is_none() {
+                if let Ok(snaps) = capture_all_snapshots_sdk(client) {
+                    flow_snapshot = Some(snaps);
+                }
+            }
             prepare_flow_slots_sdk(client, target, &keyframes, force_mode_update, &saved_sizes)
-        }) {
+        });
+        if flow_res.is_ok() {
+            if let Some(snaps) = flow_snapshot {
+                guard.last_snapshot = Some(snaps);
+            }
+        }
+        match flow_res {
             Ok(slots) => slots,
             Err(sdk_err) => {
                 if has_openrgb_binary() && sdk_err.starts_with("OpenRGB SDK unavailable") {
@@ -1228,6 +1364,54 @@ struct ResolvedTargets {
     zone_only_count: usize,
 }
 
+/// Resolve a preferred device index, preferring a matching `device_name` when indices shift.
+fn resolve_device_index(
+    controllers: &[(u32, String)],
+    preferred_id: u32,
+    name: Option<&str>,
+) -> Option<u32> {
+    let trimmed = name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_name) = trimmed {
+        // Fast path: keep preferred_id if its name still matches (handles duplicate models).
+        if let Some((id, n)) = controllers.iter().find(|(id, _)| *id == preferred_id) {
+            if n.trim().eq_ignore_ascii_case(target_name) {
+                return Some(*id);
+            }
+        }
+        if let Some((id, _)) = controllers
+            .iter()
+            .find(|(_, n)| n.trim().eq_ignore_ascii_case(target_name))
+        {
+            return Some(*id);
+        }
+    }
+    controllers
+        .iter()
+        .find(|(id, _)| *id == preferred_id)
+        .map(|(id, _)| *id)
+}
+
+/// Resolve a preferred zone index on `ctrl`, preferring a matching `zone_name` when indices shift.
+fn resolve_zone_index(ctrl: &SdkController, preferred_zone_id: u32, zone_name: Option<&str>) -> u32 {
+    let trimmed = zone_name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_name) = trimmed {
+        if let Some(z) = ctrl.zones.get(preferred_zone_id as usize) {
+            if z.name.trim().eq_ignore_ascii_case(target_name) {
+                return preferred_zone_id;
+            }
+        }
+        if let Some((idx, _)) = ctrl
+            .zones
+            .iter()
+            .enumerate()
+            .find(|(_, z)| z.name.trim().eq_ignore_ascii_case(target_name))
+        {
+            return idx as u32;
+        }
+    }
+    preferred_zone_id
+}
+
 fn resolve_targets(
     client: &mut SdkClient,
     target: &DeviceTarget,
@@ -1244,32 +1428,94 @@ fn resolve_targets(
                 zone_only_count: 0,
             })
         }
-        DeviceTarget::Specific { ids, zones } => {
+        DeviceTarget::Specific {
+            ids,
+            zones,
+            device_names,
+        } => {
+            let needs_lookup = !device_names.is_empty()
+                || zones
+                    .iter()
+                    .any(|z| z.device_name.is_some() || z.zone_name.is_some());
+            let mut controllers: Vec<(u32, SdkController)> = Vec::new();
+            let mut names: Vec<(u32, String)> = Vec::new();
+            if needs_lookup {
+                for id in 0..count {
+                    let ctrl = client.request_controller_data(id)?;
+                    names.push((id, ctrl.name.clone()));
+                    controllers.push((id, ctrl));
+                }
+            }
+
             let mut whole_devices = Vec::new();
-            for &id in ids {
-                if id < count && !whole_devices.contains(&id) {
-                    whole_devices.push(id);
+            if !device_names.is_empty() && device_names.len() == ids.len() {
+                for (&id, name) in ids.iter().zip(device_names.iter()) {
+                    if let Some(resolved) = resolve_device_index(&names, id, Some(name)) {
+                        if !whole_devices.contains(&resolved) {
+                            whole_devices.push(resolved);
+                        }
+                    }
+                }
+            } else {
+                for name in device_names {
+                    if let Some(resolved) = resolve_device_index(&names, u32::MAX, Some(name)) {
+                        if !whole_devices.contains(&resolved) {
+                            whole_devices.push(resolved);
+                        }
+                    }
+                }
+                if device_names.is_empty() || whole_devices.is_empty() {
+                    for &id in ids {
+                        if id < count && !whole_devices.contains(&id) {
+                            whole_devices.push(id);
+                        }
+                    }
                 }
             }
 
             let mut device_zones: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             let mut zone_only_count = 0usize;
-            for ZoneTarget { device_id, zone_id } in zones {
-                if *device_id >= count {
+            for ZoneTarget {
+                device_id,
+                zone_id,
+                device_name,
+                zone_name,
+            } in zones
+            {
+                let resolved_dev = if needs_lookup {
+                    resolve_device_index(&names, *device_id, device_name.as_deref())
+                } else if *device_id < count {
+                    Some(*device_id)
+                } else {
+                    None
+                };
+                let Some(resolved_dev) = resolved_dev else {
                     continue;
-                }
+                };
                 // Whole device selection supersedes individual zone entries on that device.
-                if whole_devices.contains(device_id) {
+                if whole_devices.contains(&resolved_dev) {
                     continue;
                 }
-                let list = device_zones.entry(*device_id).or_default();
-                if !list.contains(zone_id) {
-                    list.push(*zone_id);
+                let resolved_zone = if zone_name.is_some() {
+                    controllers
+                        .iter()
+                        .find(|(id, _)| *id == resolved_dev)
+                        .map(|(_, c)| resolve_zone_index(c, *zone_id, zone_name.as_deref()))
+                        .unwrap_or(*zone_id)
+                } else {
+                    *zone_id
+                };
+                let list = device_zones.entry(resolved_dev).or_default();
+                if !list.contains(&resolved_zone) {
+                    list.push(resolved_zone);
                     zone_only_count += 1;
                 }
             }
 
-            if whole_devices.is_empty() && device_zones.is_empty() && (!ids.is_empty() || !zones.is_empty()) {
+            if whole_devices.is_empty()
+                && device_zones.is_empty()
+                && (!ids.is_empty() || !zones.is_empty() || !device_names.is_empty())
+            {
                 return Err(SdkError::Logical(format!(
                     "Target device(s)/zone(s) not found (OpenRGB reports {count} device(s))"
                 )));
@@ -1805,6 +2051,12 @@ impl SdkClient {
         Ok(())
     }
 
+    fn update_leds_slice(&mut self, device_idx: u32, colors: &[[u8; 4]]) -> Result<(), SdkError> {
+        let payload = encode_update_leds_slice_payload(colors);
+        self.send_packet(device_idx, PKT_UPDATE_LEDS, &payload)?;
+        Ok(())
+    }
+
     fn update_zone_leds(
         &mut self,
         device_idx: u32,
@@ -2055,6 +2307,18 @@ fn encode_update_mode_payload(mode_idx: i32, mode: &SdkMode, protocol_ver: u32) 
     out
 }
 
+fn encode_update_leds_slice_payload(colors: &[[u8; 4]]) -> Vec<u8> {
+    let count = colors.len().min(u16::MAX as usize);
+    let total_len = (4 + 2 + count * 4) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for color in &colors[..count] {
+        out.extend_from_slice(color);
+    }
+    out
+}
+
 fn encode_update_leds_payload(num_leds: usize, color: [u8; 4]) -> Vec<u8> {
     let count = num_leds.min(u16::MAX as usize);
     let total_len = (4 + 2 + count * 4) as u32;
@@ -2132,10 +2396,13 @@ fn format_scaled_hex(hex: &str, percent: u8) -> String {
 }
 
 fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), String> {
+    if matches!(action, RgbAction::RestorePrevious) {
+        return Err("Restore Previous State requires the OpenRGB SDK server".into());
+    }
     if let RgbAction::MatchWallpaper { mode, percent } = action {
         let palette = wallpaper::current_wallpaper_palette()?;
         if *mode == WallpaperColorMode::Palette {
-            if let DeviceTarget::Specific { ids, zones } = target {
+            if let DeviceTarget::Specific { ids, zones, .. } = target {
                 let mut assignments = Vec::new();
                 let mut idx = 0usize;
                 for &dev_id in ids {
@@ -2145,6 +2412,8 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
                         hex: palette.palette_color_at(idx).to_string(),
                         percent: *percent,
                         turn_off: false,
+                        device_name: None,
+                        zone_name: None,
                     });
                     idx += 1;
                 }
@@ -2158,6 +2427,8 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
                         hex: palette.palette_color_at(idx).to_string(),
                         percent: *percent,
                         turn_off: false,
+                        device_name: None,
+                        zone_name: None,
                     });
                     idx += 1;
                 }
@@ -2191,6 +2462,7 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
             hex,
             percent,
             turn_off,
+            ..
         } in assignments
         {
             cmd.args(["--device", &device_id.to_string()]);
@@ -2215,7 +2487,7 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
             DeviceTarget::All => {
                 cmd.args(&args);
             }
-            DeviceTarget::Specific { ids, zones } => {
+            DeviceTarget::Specific { ids, zones, .. } => {
                 if matches!(action, RgbAction::LoadProfile { .. })
                     || (ids.is_empty() && zones.is_empty())
                 {
@@ -2358,7 +2630,9 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
                 scaled_hex,
             ]
         }
-        RgbAction::SetZoneColors { .. } | RgbAction::MatchWallpaper { .. } => Vec::new(),
+        RgbAction::SetZoneColors { .. }
+        | RgbAction::MatchWallpaper { .. }
+        | RgbAction::RestorePrevious => Vec::new(),
         RgbAction::LoadProfile { name } => vec!["-p".to_string(), name.clone()],
     }
 }
@@ -2366,6 +2640,51 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_device_and_zone_by_name_when_indices_shift() {
+        let ctrls = vec![
+            (0, "Corsair RAM".to_string()),
+            (1, "MSI Motherboard".to_string()),
+            (2, "Corsair RAM".to_string()),
+        ];
+        // Preferred ID matches name -> stays at 2 (distinguishes duplicate models)
+        assert_eq!(resolve_device_index(&ctrls, 2, Some("Corsair RAM")), Some(2));
+        // Preferred ID shifted from 0 to 1 -> resolves by name to 1
+        assert_eq!(
+            resolve_device_index(&ctrls, 0, Some("msi motherboard")),
+            Some(1)
+        );
+        // Unknown name -> falls back to preferred ID if in range
+        assert_eq!(resolve_device_index(&ctrls, 1, Some("Removed Device")), Some(1));
+
+        let ctrl = SdkController {
+            name: "MSI".into(),
+            active_mode: 0,
+            modes: vec![],
+            zones: vec![
+                SdkZone {
+                    name: "JRGB1".into(),
+                    leds_min: 1,
+                    leds_max: 1,
+                    leds_count: 1,
+                },
+                SdkZone {
+                    name: "JARGB_V2_1".into(),
+                    leds_min: 0,
+                    leds_max: 240,
+                    leds_count: 12,
+                },
+            ],
+            num_leds: 13,
+            led_colors: vec![],
+        };
+        assert_eq!(resolve_zone_index(&ctrl, 0, Some("JARGB_V2_1")), 1);
+        assert_eq!(resolve_zone_index(&ctrl, 1, Some("Missing")), 1);
+
+        let payload = encode_update_leds_slice_payload(&[[1, 2, 3, 0], [4, 5, 6, 0]]);
+        assert_eq!(payload.len(), 4 + 2 + 8);
+    }
 
     fn make_mode(name: &str, flags: u32, color_mode: u32) -> SdkMode {
         SdkMode {

@@ -400,10 +400,8 @@ impl AppView {
                         format!("{dev_name} · {z_name}"),
                         DeviceTarget::Specific {
                             ids: vec![],
-                            zones: vec![ZoneTarget {
-                                device_id: dev_id,
-                                zone_id: zid,
-                            }],
+                            zones: vec![ZoneTarget::new(dev_id, zid)],
+                            device_names: vec![],
                         },
                     )
                 }
@@ -412,6 +410,7 @@ impl AppView {
                     DeviceTarget::Specific {
                         ids: vec![dev_id],
                         zones: vec![],
+                        device_names: vec![],
                     },
                 ),
             }
@@ -993,7 +992,7 @@ impl AppView {
                     .as_ref()
                     .map(|p| hex_to_hsla(p.color_for_mode(*mode)))
                     .unwrap_or(theme.primary),
-                RgbAction::LoadProfile { .. } => theme.primary,
+                RgbAction::LoadProfile { .. } | RgbAction::RestorePrevious => theme.primary,
                 RgbAction::TurnOff => theme.muted_foreground,
             }
         };
@@ -1215,6 +1214,15 @@ impl AppView {
                                             .gap_1()
                                             .items_center()
                                             .child(Icon::new(IconName::Layers).xsmall())
+                                            .child(action_summary),
+                                    )
+                                }
+                                RgbAction::RestorePrevious => {
+                                    Tag::primary().outline().small().child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(Icon::new(IconName::RefreshCw).xsmall())
                                             .child(action_summary),
                                     )
                                 }
@@ -1611,6 +1619,11 @@ impl AppView {
                                                                         },
                                                                         device_target:
                                                                             DeviceTarget::All,
+                                                                        conditions: vec![],
+                                                                        stop_on_match: false,
+                                                                        run_on_startup: true,
+                                                                        delay_secs: 0,
+                                                                        cooldown_secs: 0,
                                                                     };
                                                                     RuleEditorView::open_draft_in_sheet(
                                                                         this.store.clone(),
@@ -1887,6 +1900,7 @@ impl AppView {
                                                                             DeviceTarget::Specific {
                                                                                 ids: vec![dev_id],
                                                                                 zones: vec![],
+                                                                                device_names: vec![],
                                                                             },
                                                                             cx,
                                                                         );
@@ -1925,6 +1939,7 @@ impl AppView {
                                                                         DeviceTarget::Specific {
                                                                             ids: vec![dev_id],
                                                                             zones: vec![],
+                                                                            device_names: vec![],
                                                                         },
                                                                         cx,
                                                                     );
@@ -2198,10 +2213,11 @@ impl AppView {
                                                                                                 },
                                                                                                 DeviceTarget::Specific {
                                                                                                     ids: vec![],
-                                                                                                    zones: vec![ZoneTarget {
-                                                                                                        device_id: dev_id,
+                                                                                                    zones: vec![ZoneTarget::new(
+                                                                                                        dev_id,
                                                                                                         zone_id,
-                                                                                                    }],
+                                                                                                    )],
+                                                                                                    device_names: vec![],
                                                                                                 },
                                                                                                 cx,
                                                                                             );
@@ -2273,10 +2289,11 @@ impl AppView {
                                                                                         RgbAction::TurnOff,
                                                                                         DeviceTarget::Specific {
                                                                                             ids: vec![],
-                                                                                            zones: vec![ZoneTarget {
-                                                                                                device_id: dev_id,
+                                                                                            zones: vec![ZoneTarget::new(
+                                                                                                dev_id,
                                                                                                 zone_id,
-                                                                                            }],
+                                                                                            )],
+                                                                                            device_names: vec![],
                                                                                         },
                                                                                         cx,
                                                                                     );

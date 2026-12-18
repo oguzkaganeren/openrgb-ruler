@@ -1,15 +1,22 @@
 use chrono::{Datelike, Local, Timelike};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, interval};
 
 use crate::instance;
-use crate::model::{Rule, Trigger};
+use crate::model::{
+    DeviceTarget, ProcessMatchMode, RgbAction, Rule, RuleCondition, Trigger, parse_time_minutes,
+    time_in_range,
+};
 use crate::openrgb;
 use crate::wallpaper::{self, WallpaperPalette};
+
+static IS_LOCKED: AtomicBool = AtomicBool::new(false);
+static RULE_LAST_FIRED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 const TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -206,62 +213,343 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
 
     tokio::spawn(process_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(time_watcher(rules.clone(), event_tx.clone()));
-    tokio::spawn(wallpaper_watcher(rules, event_tx));
+    tokio::spawn(wallpaper_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(reconcile_on_startup(rules, event_tx));
 }
 
 // ── Rule evaluator ────────────────────────────────────────────────────────────
+
+struct MatchedRule {
+    id: String,
+    name: String,
+    action: RgbAction,
+    target: DeviceTarget,
+    delay_secs: u64,
+    cooldown_secs: u64,
+}
+
+pub fn matches_process_name(running_name: &str, pattern: &str, mode: ProcessMatchMode) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    match mode {
+        ProcessMatchMode::Exact => running_name == pattern,
+        ProcessMatchMode::CaseInsensitive => running_name.eq_ignore_ascii_case(pattern),
+        ProcessMatchMode::Contains => running_name
+            .to_ascii_lowercase()
+            .contains(&pattern.to_ascii_lowercase()),
+    }
+}
+
+fn any_process_matches(running: &HashSet<String>, pattern: &str, mode: ProcessMatchMode) -> bool {
+    running
+        .iter()
+        .any(|name| matches_process_name(name, pattern, mode))
+}
+
+fn conditions_hold(
+    conditions: &[RuleCondition],
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+) -> bool {
+    conditions.iter().all(|cond| match cond {
+        RuleCondition::TimeRange { start, end } => time_in_range(now_min, start, end),
+        RuleCondition::SessionLocked { locked } => is_locked == *locked,
+        RuleCondition::ProcessRunning {
+            process_name,
+            running,
+            match_mode,
+        } => {
+            let found = running_procs
+                .is_some_and(|set| any_process_matches(set, process_name, *match_mode));
+            found == *running
+        }
+    })
+}
+
+fn select_matching_rules(
+    rules: &[Rule],
+    event: &Trigger,
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+    now_instant: Instant,
+    last_fired: &HashMap<String, Instant>,
+) -> Vec<MatchedRule> {
+    let mut selected = Vec::new();
+    for r in rules {
+        if !r.enabled || !r.triggers.iter().any(|t| triggers_match(t, event)) {
+            continue;
+        }
+        if !conditions_hold(&r.conditions, now_min, is_locked, running_procs) {
+            continue;
+        }
+        if r.cooldown_secs > 0 {
+            if let Some(&prev) = last_fired.get(&r.id) {
+                if now_instant.saturating_duration_since(prev) < Duration::from_secs(r.cooldown_secs)
+                {
+                    continue;
+                }
+            }
+        }
+        selected.push(MatchedRule {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            action: r.action.clone(),
+            target: r.device_target.clone(),
+            delay_secs: r.delay_secs,
+            cooldown_secs: r.cooldown_secs,
+        });
+        if r.stop_on_match {
+            break;
+        }
+    }
+    selected
+}
+
+async fn run_matched_rule(
+    name: String,
+    action: RgbAction,
+    target: DeviceTarget,
+    trigger_label: String,
+    force_mode: bool,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let action_label = action.summary();
+    let res = tokio::task::spawn_blocking(move || {
+        if force_mode {
+            openrgb::execute_action_sync_mode(&action, &target)
+        } else {
+            openrgb::execute_action(&action, &target)
+        }
+    })
+    .await;
+
+    let error = match res {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => {
+            eprintln!("[watcher] openrgb action failed: {e}");
+            Some(e)
+        }
+        Err(e) => {
+            let msg = format!("OpenRGB worker panicked: {e}");
+            eprintln!("[watcher] {msg}");
+            Some(msg)
+        }
+    };
+    let timestamp = Local::now().format("%H:%M:%S").to_string();
+    let _ = event_tx.send(WatcherEvent::RuleFired {
+        rule_name: name,
+        trigger_label,
+        action_label,
+        timestamp,
+        error,
+    });
+}
 
 async fn evaluate_trigger(
     event: &Trigger,
     rules: &RwLock<Vec<Rule>>,
     event_tx: &UnboundedSender<WatcherEvent>,
 ) {
-    if is_duplicate_trigger(event, Instant::now()) {
+    match event {
+        Trigger::SystemLock => IS_LOCKED.store(true, Ordering::Relaxed),
+        Trigger::SystemUnlock => IS_LOCKED.store(false, Ordering::Relaxed),
+        _ => {}
+    }
+
+    let now_instant = Instant::now();
+    if is_duplicate_trigger(event, now_instant) {
         return;
     }
 
-    let matched = {
+    let snapshot = {
         let Ok(guard) = rules.read() else { return };
-        guard
+        guard.clone()
+    };
+
+    let needs_procs = snapshot.iter().any(|r| {
+        r.enabled
+            && r.triggers.iter().any(|t| triggers_match(t, event))
+            && r.conditions
+                .iter()
+                .any(|c| matches!(c, RuleCondition::ProcessRunning { .. }))
+    });
+    let running_procs = if needs_procs {
+        Some(
+            tokio::task::spawn_blocking(get_running_processes)
+                .await
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+
+    let now_local = Local::now();
+    let now_min = (now_local.hour() * 60 + now_local.minute()) as u16;
+    let is_locked = IS_LOCKED.load(Ordering::Relaxed);
+
+    let cooldown_map = RULE_LAST_FIRED.get_or_init(|| Mutex::new(HashMap::new()));
+    let matched = {
+        let mut guard = cooldown_map.lock().unwrap_or_else(|e| e.into_inner());
+        let list = select_matching_rules(
+            &snapshot,
+            event,
+            now_min,
+            is_locked,
+            running_procs.as_ref(),
+            now_instant,
+            &guard,
+        );
+        for item in &list {
+            if item.cooldown_secs > 0 {
+                guard.insert(item.id.clone(), now_instant);
+            }
+        }
+        list
+    };
+
+    let trigger_label = event.label();
+    let force_mode = matches!(event, Trigger::Resume);
+    let allow_delay = !matches!(event, Trigger::Suspend);
+
+    for item in matched {
+        if allow_delay && item.delay_secs > 0 {
+            let tx = event_tx.clone();
+            let label = trigger_label.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(item.delay_secs)).await;
+                run_matched_rule(item.name, item.action, item.target, label, force_mode, tx).await;
+            });
+        } else {
+            run_matched_rule(
+                item.name,
+                item.action,
+                item.target,
+                trigger_label.clone(),
+                force_mode,
+                event_tx.clone(),
+            )
+            .await;
+        }
+    }
+}
+
+/// Minutes elapsed since the most recent occurrence of `(time, days)` at `(now_weekday, now_min)`.
+fn minutes_since_schedule(now_weekday: u8, now_min: u16, time: &str, days: &[u8]) -> Option<u32> {
+    let sched_min = parse_time_minutes(time)?;
+    for days_ago in 0..7u8 {
+        let day = (now_weekday + 7 - days_ago) % 7;
+        if !days.is_empty() && !days.contains(&day) {
+            continue;
+        }
+        if days_ago == 0 {
+            if sched_min <= now_min {
+                return Some((now_min - sched_min) as u32);
+            }
+        } else {
+            let mins = (days_ago as u32 - 1) * 1440 + (1440 - sched_min as u32) + now_min as u32;
+            return Some(mins);
+        }
+    }
+    None
+}
+
+async fn reconcile_on_startup(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let snapshot = {
+        let Ok(guard) = rules.read() else { return };
+        guard.clone()
+    };
+    let startup_rules: Vec<&Rule> = snapshot
+        .iter()
+        .filter(|r| r.enabled && r.run_on_startup)
+        .collect();
+    if startup_rules.is_empty() {
+        return;
+    }
+
+    let now_local = Local::now();
+    let now_weekday = now_local.weekday().num_days_from_sunday() as u8;
+    let now_min = (now_local.hour() * 60 + now_local.minute()) as u16;
+    let is_locked = IS_LOCKED.load(Ordering::Relaxed);
+
+    let needs_procs = startup_rules.iter().any(|r| {
+        r.triggers
             .iter()
-            .find(|r| r.enabled && r.triggers.iter().any(|t| triggers_match(t, event)))
-            .map(|r| (r.action.clone(), r.device_target.clone(), r.name.clone()))
-    }; // lock released before the openrgb call
+            .any(|t| matches!(t, Trigger::ProcessStart { .. }))
+            || r.conditions
+                .iter()
+                .any(|c| matches!(c, RuleCondition::ProcessRunning { .. }))
+    });
+    let running_procs = if needs_procs {
+        Some(
+            tokio::task::spawn_blocking(get_running_processes)
+                .await
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
 
-    if let Some((action, target, name)) = matched {
-        let action_label = action.summary();
-        let trigger_label = event.label();
-        let force_mode = matches!(event, Trigger::Resume);
-
-        let res = tokio::task::spawn_blocking(move || {
-            if force_mode {
-                openrgb::execute_action_sync_mode(&action, &target)
-            } else {
-                openrgb::execute_action(&action, &target)
-            }
+    // Find the single most recently elapsed TimeOfDay startup rule.
+    let best_time_rule_id: Option<String> = startup_rules
+        .iter()
+        .filter_map(|r| {
+            let min_age = r
+                .triggers
+                .iter()
+                .filter_map(|t| match t {
+                    Trigger::TimeOfDay { time, days } => {
+                        minutes_since_schedule(now_weekday, now_min, time, days)
+                    }
+                    _ => None,
+                })
+                .min()?;
+            Some((min_age, r.id.clone()))
         })
-        .await;
+        .min_by_key(|(age, _)| *age)
+        .map(|(_, id)| id);
 
-        let error = match res {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => {
-                eprintln!("[watcher] openrgb action failed: {e}");
-                Some(e)
+    for r in startup_rules {
+        if !conditions_hold(&r.conditions, now_min, is_locked, running_procs.as_ref()) {
+            continue;
+        }
+        let reason = r.triggers.iter().find_map(|t| match t {
+            Trigger::WallpaperChanged => Some("Startup · Wallpaper".to_string()),
+            Trigger::ProcessStart {
+                process_name,
+                match_mode,
+            } => running_procs
+                .as_ref()
+                .filter(|set| any_process_matches(set, process_name, *match_mode))
+                .map(|_| format!("Startup · Running: {process_name}")),
+            Trigger::TimeOfDay { time, .. }
+                if best_time_rule_id.as_deref() == Some(r.id.as_str()) =>
+            {
+                Some(format!("Startup · Schedule {time}"))
             }
-            Err(e) => {
-                let msg = format!("OpenRGB worker panicked: {e}");
-                eprintln!("[watcher] {msg}");
-                Some(msg)
-            }
-        };
-        let timestamp = Local::now().format("%H:%M:%S").to_string();
-        let _ = event_tx.send(WatcherEvent::RuleFired {
-            rule_name: name,
-            trigger_label,
-            action_label,
-            timestamp,
-            error,
+            _ => None,
         });
+        if let Some(label) = reason {
+            run_matched_rule(
+                r.name.clone(),
+                r.action.clone(),
+                r.device_target.clone(),
+                label,
+                false,
+                event_tx.clone(),
+            )
+            .await;
+            if r.stop_on_match {
+                break;
+            }
+        }
     }
 }
 
@@ -275,13 +563,25 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::WallpaperChanged, Trigger::WallpaperChanged) => true,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
-            Trigger::ProcessStart { process_name: a },
-            Trigger::ProcessStart { process_name: b },
-        ) => a == b,
+            Trigger::ProcessStart {
+                process_name: a,
+                match_mode: ma,
+            },
+            Trigger::ProcessStart {
+                process_name: b,
+                match_mode: mb,
+            },
+        ) => a == b && ma == mb,
         (
-            Trigger::ProcessStop { process_name: a },
-            Trigger::ProcessStop { process_name: b },
-        ) => a == b,
+            Trigger::ProcessStop {
+                process_name: a,
+                match_mode: ma,
+            },
+            Trigger::ProcessStop {
+                process_name: b,
+                match_mode: mb,
+            },
+        ) => a == b && ma == mb,
         (
             Trigger::TimeOfDay {
                 time: rule_time,
@@ -427,6 +727,7 @@ async fn login1_session_watcher_inner(
             }
             Some(change) = locked_hint_stream.next() => {
                 if let Ok(locked) = change.get().await {
+                    IS_LOCKED.store(locked, Ordering::Relaxed);
                     let was = prev_locked.replace(locked);
                     if was.is_some() && was != Some(locked) {
                         let trigger = if locked { Trigger::SystemLock } else { Trigger::SystemUnlock };
@@ -565,22 +866,42 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSende
     loop {
         ticker.tick().await;
 
-        let watched: HashSet<String> = {
+        let (watched_start, watched_stop): (
+            Vec<(String, ProcessMatchMode)>,
+            Vec<(String, ProcessMatchMode)>,
+        ) = {
             let Ok(guard) = rules.read() else { continue };
-            guard
-                .iter()
-                .filter(|r| r.enabled)
-                .flat_map(|r| {
-                    r.triggers.iter().filter_map(|t| match t {
-                        Trigger::ProcessStart { process_name }
-                        | Trigger::ProcessStop { process_name } => Some(process_name.clone()),
-                        _ => None,
-                    })
-                })
-                .collect()
+            let mut starts = Vec::new();
+            let mut stops = Vec::new();
+            for r in guard.iter().filter(|r| r.enabled) {
+                for t in &r.triggers {
+                    match t {
+                        Trigger::ProcessStart {
+                            process_name,
+                            match_mode,
+                        } => {
+                            let pair = (process_name.clone(), *match_mode);
+                            if !starts.contains(&pair) {
+                                starts.push(pair);
+                            }
+                        }
+                        Trigger::ProcessStop {
+                            process_name,
+                            match_mode,
+                        } => {
+                            let pair = (process_name.clone(), *match_mode);
+                            if !stops.contains(&pair) {
+                                stops.push(pair);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (starts, stops)
         };
 
-        if watched.is_empty() {
+        if watched_start.is_empty() && watched_stop.is_empty() {
             prev = None;
             continue;
         }
@@ -590,11 +911,14 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSende
             .unwrap_or_default();
 
         if let Some(ref previous) = prev {
-            for name in current.difference(previous) {
-                if watched.contains(name) {
+            for (pattern, mode) in &watched_start {
+                if !any_process_matches(previous, pattern, *mode)
+                    && any_process_matches(&current, pattern, *mode)
+                {
                     evaluate_trigger(
                         &Trigger::ProcessStart {
-                            process_name: name.clone(),
+                            process_name: pattern.clone(),
+                            match_mode: *mode,
                         },
                         &rules,
                         &event_tx,
@@ -603,11 +927,14 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSende
                 }
             }
 
-            for name in previous.difference(&current) {
-                if watched.contains(name) {
+            for (pattern, mode) in &watched_stop {
+                if any_process_matches(previous, pattern, *mode)
+                    && !any_process_matches(&current, pattern, *mode)
+                {
                     evaluate_trigger(
                         &Trigger::ProcessStop {
-                            process_name: name.clone(),
+                            process_name: pattern.clone(),
+                            match_mode: *mode,
                         },
                         &rules,
                         &event_tx,
@@ -717,7 +1044,89 @@ async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSen
     }
 }
 
-/// Inspect `/proc` and return the set of currently running process basenames.
+/// Extract a filename splitting on both POSIX `/` and Windows `\` separators (for Wine/Proton).
+fn cross_platform_basename(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches('"')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+/// Extract searchable process names from `/proc/<pid>/cmdline` (and optional `/proc/<pid>/comm`).
+fn extract_process_names(cmdline: &[u8], comm: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let args: Vec<&str> = cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+
+    if let Some(first) = args.first() {
+        let base = cross_platform_basename(first);
+        if !base.is_empty() {
+            out.push(base.to_string());
+        }
+        let lower = base.to_ascii_lowercase();
+        let is_wine = matches!(
+            lower.as_str(),
+            "wine" | "wine64" | "wine-preloader" | "wine64-preloader" | "start.exe" | "explorer.exe"
+        );
+        let is_interpreter = matches!(
+            lower.as_str(),
+            "python" | "python3" | "bash" | "sh" | "zsh" | "node" | "nodejs" | "ruby" | "perl"
+        ) || lower.starts_with("python3.");
+
+        if is_wine {
+            for arg in args.iter().skip(1) {
+                let candidate = cross_platform_basename(arg);
+                let cand_lower = candidate.to_ascii_lowercase();
+                if cand_lower.ends_with(".exe")
+                    && !matches!(cand_lower.as_str(), "start.exe" | "explorer.exe" | "conhost.exe")
+                    && !out.iter().any(|s| s == candidate)
+                {
+                    out.push(candidate.to_string());
+                }
+            }
+        } else if lower == "java" {
+            let mut iter = args.iter().skip(1);
+            while let Some(arg) = iter.next() {
+                if *arg == "-jar" {
+                    if let Some(jar) = iter.next() {
+                        let candidate = cross_platform_basename(jar);
+                        if !candidate.is_empty() && !out.iter().any(|s| s == candidate) {
+                            out.push(candidate.to_string());
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if is_interpreter {
+            for arg in args.iter().skip(1) {
+                if arg.starts_with('-') {
+                    if matches!(*arg, "-c" | "-e" | "-m") {
+                        break;
+                    }
+                    continue;
+                }
+                let candidate = cross_platform_basename(arg);
+                if !candidate.is_empty() && !out.iter().any(|s| s == candidate) {
+                    out.push(candidate.to_string());
+                }
+                break;
+            }
+        }
+    } else if let Some(c) = comm {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    out
+}
+
+/// Inspect `/proc` and return the set of currently running process names (including Wine/Proton `.exe` and scripts).
 pub fn get_running_processes() -> HashSet<String> {
     let mut names = HashSet::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -733,24 +1142,14 @@ pub fn get_running_processes() -> HashSet<String> {
             continue;
         }
 
-        let Ok(data) = std::fs::read(path.join("cmdline")) else {
-            continue;
+        let cmdline = std::fs::read(path.join("cmdline")).unwrap_or_default();
+        let comm = if cmdline.is_empty() {
+            std::fs::read_to_string(path.join("comm")).ok()
+        } else {
+            None
         };
-        let exe = data
-            .split(|&b| b == 0)
-            .next()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .unwrap_or("")
-            .to_string();
-
-        let basename = std::path::Path::new(&exe)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-
-        if !basename.is_empty() {
-            names.insert(basename);
+        for name in extract_process_names(&cmdline, comm.as_deref()) {
+            names.insert(name);
         }
     }
 
@@ -783,10 +1182,12 @@ mod tests {
         ));
         assert!(triggers_match(
             &Trigger::ProcessStart {
-                process_name: "steam".into()
+                process_name: "steam".into(),
+                match_mode: ProcessMatchMode::Exact,
             },
             &Trigger::ProcessStart {
-                process_name: "steam".into()
+                process_name: "steam".into(),
+                match_mode: ProcessMatchMode::Exact,
             }
         ));
         assert!(triggers_match(
@@ -837,5 +1238,78 @@ mod tests {
             &Trigger::SystemLock,
             base + TRIGGER_DEDUP_WINDOW + Duration::from_millis(50)
         ));
+    }
+
+    #[test]
+    fn extract_process_names_handles_wine_proton_scripts_and_comm() {
+        let wine = b"/usr/bin/wine64-preloader\0C:\\Program Files\\Game\\Cyberpunk2077.exe\0-dx12\0";
+        let names = extract_process_names(wine, None);
+        assert!(names.contains(&"wine64-preloader".to_string()));
+        assert!(names.contains(&"Cyberpunk2077.exe".to_string()));
+
+        let direct_win = b"Z:\\home\\user\\MyGame.exe\0";
+        assert_eq!(extract_process_names(direct_win, None), vec!["MyGame.exe"]);
+
+        let py = b"/usr/bin/python3\0/opt/tools/sync_rgb.py\0--fast\0";
+        let py_names = extract_process_names(py, None);
+        assert!(py_names.contains(&"python3".to_string()));
+        assert!(py_names.contains(&"sync_rgb.py".to_string()));
+
+        let java = b"java\0-Xmx2G\0-jar\0/srv/minecraft.jar\0nogui\0";
+        let java_names = extract_process_names(java, None);
+        assert!(java_names.contains(&"minecraft.jar".to_string()));
+
+        assert_eq!(extract_process_names(b"", Some("kworker\n")), vec!["kworker"]);
+
+        assert!(matches_process_name("Cyberpunk2077.exe", "cyberpunk2077.exe", ProcessMatchMode::CaseInsensitive));
+        assert!(!matches_process_name("Cyberpunk2077.exe", "cyberpunk2077.exe", ProcessMatchMode::Exact));
+        assert!(matches_process_name("Cyberpunk2077.exe", "cyberpunk", ProcessMatchMode::Contains));
+    }
+
+    #[test]
+    fn minutes_since_schedule_and_multi_rule_selection() {
+        // Wednesday (3) 10:30
+        assert_eq!(minutes_since_schedule(3, 10 * 60 + 30, "08:00", &[]), Some(150));
+        // Scheduled later today -> wraps to yesterday
+        assert_eq!(minutes_since_schedule(3, 10 * 60 + 30, "22:00", &[]), Some(12 * 60 + 30));
+        // Restricted to Monday (1)
+        assert_eq!(
+            minutes_since_schedule(3, 10 * 60 + 30, "08:00", &[1]),
+            Some(2 * 1440 + 150)
+        );
+
+        let make_rule = |id: &str, stop: bool, cooldown: u64, conds: Vec<RuleCondition>| Rule {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            triggers: vec![Trigger::SystemLock],
+            action: RgbAction::TurnOff,
+            device_target: DeviceTarget::All,
+            conditions: conds,
+            stop_on_match: stop,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: cooldown,
+        };
+
+        let now = Instant::now();
+        let rules = vec![
+            make_rule("r1", false, 60, vec![]),
+            make_rule("r2", true, 0, vec![RuleCondition::TimeRange { start: "22:00".into(), end: "07:00".into() }]),
+            make_rule("r3", false, 0, vec![]),
+        ];
+
+        // At 12:00, r2 fails time guard -> r1 and r3 both match (r2 didn't stop_on_match)
+        let last = HashMap::new();
+        let m1 = select_matching_rules(&rules, &Trigger::SystemLock, 12 * 60, false, None, now, &last);
+        let ids1: Vec<&str> = m1.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids1, vec!["r1", "r3"]);
+
+        // At 23:00 with r1 on cooldown -> r2 matches and stops before r3
+        let mut last2 = HashMap::new();
+        last2.insert("r1".into(), now - Duration::from_secs(10));
+        let m2 = select_matching_rules(&rules, &Trigger::SystemLock, 23 * 60, false, None, now, &last2);
+        let ids2: Vec<&str> = m2.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids2, vec!["r2"]);
     }
 }

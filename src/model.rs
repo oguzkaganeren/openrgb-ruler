@@ -1,9 +1,134 @@
 use serde::{Deserialize, Serialize};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_default_match_mode(m: &ProcessMatchMode) -> bool {
+    *m == ProcessMatchMode::Exact
+}
+
+/// How process-name triggers and conditions match against running processes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProcessMatchMode {
+    /// Exact case-sensitive basename match (legacy default).
+    #[default]
+    Exact,
+    /// Exact case-insensitive basename match (e.g. `game.exe` matches `Game.exe`).
+    CaseInsensitive,
+    /// Case-insensitive substring match against extracted process names.
+    Contains,
+}
+
+impl ProcessMatchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessMatchMode::Exact => "Exact",
+            ProcessMatchMode::CaseInsensitive => "Ignore Case",
+            ProcessMatchMode::Contains => "Contains",
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => ProcessMatchMode::CaseInsensitive,
+            2 => ProcessMatchMode::Contains,
+            _ => ProcessMatchMode::Exact,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ProcessMatchMode::Exact => 0,
+            ProcessMatchMode::CaseInsensitive => 1,
+            ProcessMatchMode::Contains => 2,
+        }
+    }
+}
+
+/// Guard condition evaluated with AND semantics when a rule's trigger fires.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum RuleCondition {
+    /// Match only when local time is within `[start, end]` (`HH:MM`, supports overnight wrap like `22:00`..`07:00`).
+    TimeRange { start: String, end: String },
+    /// Match only when the desktop session is locked (`locked: true`) or unlocked (`locked: false`).
+    SessionLocked { locked: bool },
+    /// Match only when a process matching `process_name` is running (`running: true`) or not running (`running: false`).
+    ProcessRunning {
+        process_name: String,
+        #[serde(default = "default_true")]
+        running: bool,
+        #[serde(default, skip_serializing_if = "is_default_match_mode")]
+        match_mode: ProcessMatchMode,
+    },
+}
+
+impl RuleCondition {
+    pub fn label(&self) -> String {
+        match self {
+            RuleCondition::TimeRange { start, end } => format!("Time {start}–{end}"),
+            RuleCondition::SessionLocked { locked: true } => "While locked".to_string(),
+            RuleCondition::SessionLocked { locked: false } => "While unlocked".to_string(),
+            RuleCondition::ProcessRunning {
+                process_name,
+                running,
+                match_mode,
+            } => {
+                let state = if *running { "running" } else { "not running" };
+                if *match_mode == ProcessMatchMode::Exact {
+                    format!("{process_name} {state}")
+                } else {
+                    format!("{process_name} ({}) {state}", match_mode.label())
+                }
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ZoneTarget {
     pub device_id: u32,
     pub zone_id: u32,
+    /// Optional device name used to stay resilient when OpenRGB device indices shift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Optional zone name used to stay resilient when zone indices shift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_name: Option<String>,
+}
+
+impl ZoneTarget {
+    pub fn new(device_id: u32, zone_id: u32) -> Self {
+        Self {
+            device_id,
+            zone_id,
+            device_name: None,
+            zone_name: None,
+        }
+    }
+
+    pub fn from_known(device_id: u32, zone_id: u32, known_devices: &[RgbDevice]) -> Self {
+        let dev = known_devices.iter().find(|d| d.id == device_id);
+        let device_name = dev.map(|d| d.name.clone());
+        let zone_name = dev
+            .and_then(|d| d.zones.iter().find(|z| z.id == zone_id))
+            .map(|z| z.name.clone());
+        Self {
+            device_id,
+            zone_id,
+            device_name,
+            zone_name,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -17,6 +142,9 @@ pub enum DeviceTarget {
         ids: Vec<u32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         zones: Vec<ZoneTarget>,
+        /// Optional device names paired with `ids` for resilience across USB replugs/reboots.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        device_names: Vec<String>,
     },
 }
 
@@ -30,7 +158,7 @@ impl DeviceTarget {
     pub fn summary(&self, known_devices: &[RgbDevice]) -> String {
         match self {
             DeviceTarget::All => "All Devices".to_string(),
-            DeviceTarget::Specific { ids, zones } => {
+            DeviceTarget::Specific { ids, zones, .. } => {
                 if ids.is_empty() && zones.is_empty() {
                     "No devices selected".to_string()
                 } else if zones.is_empty() {
@@ -130,6 +258,21 @@ pub struct Rule {
     pub action: RgbAction,
     #[serde(default)]
     pub device_target: DeviceTarget,
+    /// Optional guard conditions (all must hold for the rule to fire).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<RuleCondition>,
+    /// When `true`, stop evaluating lower-priority rules for the same trigger event.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_on_match: bool,
+    /// When `true`, reconcile this rule once on startup if its schedule/process/wallpaper applies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_on_startup: bool,
+    /// Optional delay in seconds before executing the action after matching.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delay_secs: u64,
+    /// Minimum interval in seconds before this rule may fire again automatically.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cooldown_secs: u64,
 }
 
 /// Raw deserialization helper — supports old single-`trigger` format and new `triggers` array.
@@ -144,6 +287,16 @@ struct RuleRaw {
     action: RgbAction,
     #[serde(default)]
     device_target: DeviceTarget,
+    #[serde(default)]
+    conditions: Vec<RuleCondition>,
+    #[serde(default)]
+    stop_on_match: bool,
+    #[serde(default)]
+    run_on_startup: bool,
+    #[serde(default)]
+    delay_secs: u64,
+    #[serde(default)]
+    cooldown_secs: u64,
 }
 
 impl From<RuleRaw> for Rule {
@@ -161,6 +314,11 @@ impl From<RuleRaw> for Rule {
             triggers,
             action: raw.action,
             device_target: raw.device_target,
+            conditions: raw.conditions,
+            stop_on_match: raw.stop_on_match,
+            run_on_startup: raw.run_on_startup,
+            delay_secs: raw.delay_secs,
+            cooldown_secs: raw.cooldown_secs,
         }
     }
 }
@@ -170,8 +328,16 @@ impl From<RuleRaw> for Rule {
 pub enum Trigger {
     SystemLock,
     SystemUnlock,
-    ProcessStart { process_name: String },
-    ProcessStop { process_name: String },
+    ProcessStart {
+        process_name: String,
+        #[serde(default, skip_serializing_if = "is_default_match_mode")]
+        match_mode: ProcessMatchMode,
+    },
+    ProcessStop {
+        process_name: String,
+        #[serde(default, skip_serializing_if = "is_default_match_mode")]
+        match_mode: ProcessMatchMode,
+    },
     SessionIdle { seconds: u64 },
     /// Fired when the screensaver/idle state ends (user becomes active again).
     SessionActive,
@@ -190,8 +356,26 @@ impl Trigger {
         match self {
             Trigger::SystemLock => "System Lock".to_string(),
             Trigger::SystemUnlock => "System Unlock".to_string(),
-            Trigger::ProcessStart { process_name } => format!("Process Start: {process_name}"),
-            Trigger::ProcessStop { process_name } => format!("Process Stop: {process_name}"),
+            Trigger::ProcessStart {
+                process_name,
+                match_mode,
+            } => {
+                if *match_mode == ProcessMatchMode::Exact {
+                    format!("Process Start: {process_name}")
+                } else {
+                    format!("Process Start: {process_name} ({})", match_mode.label())
+                }
+            }
+            Trigger::ProcessStop {
+                process_name,
+                match_mode,
+            } => {
+                if *match_mode == ProcessMatchMode::Exact {
+                    format!("Process Stop: {process_name}")
+                } else {
+                    format!("Process Stop: {process_name} ({})", match_mode.label())
+                }
+            }
             Trigger::SessionIdle { seconds } => {
                 if *seconds >= 60 && *seconds % 60 == 0 {
                     let mins = seconds / 60;
@@ -242,6 +426,12 @@ pub struct ZoneColorAssignment {
     /// When `true`, turns off LEDs on this device or zone instead of setting a color.
     #[serde(default)]
     pub turn_off: bool,
+    /// Optional device name for index-shift resilience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Optional zone name for index-shift resilience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_name: Option<String>,
 }
 
 impl ZoneColorAssignment {
@@ -295,6 +485,8 @@ pub enum RgbAction {
         #[serde(default = "default_brightness")]
         percent: u8,
     },
+    /// Restore the RGB controller state captured right before the previous action ran.
+    RestorePrevious,
 }
 
 impl RgbAction {
@@ -329,6 +521,7 @@ impl RgbAction {
             RgbAction::MatchWallpaper { mode, percent } => {
                 format!("Wallpaper · {} · {}%", mode.label(), percent)
             }
+            RgbAction::RestorePrevious => "Restore Previous State".to_string(),
         }
     }
 
@@ -395,6 +588,28 @@ pub fn scale_rgb_brightness(r: u8, g: u8, b: u8, percent: u8) -> (u8, u8, u8) {
         ((g as u32 * p) / 100) as u8,
         ((b as u32 * p) / 100) as u8,
     )
+}
+
+/// Parse a 24-hour `HH:MM` string into minutes since midnight (`0..1440`).
+pub fn parse_time_minutes(input: &str) -> Option<u16> {
+    let norm = parse_time_hhmm(input)?;
+    let (h, m) = norm.split_once(':')?;
+    let h: u16 = h.parse().ok()?;
+    let m: u16 = m.parse().ok()?;
+    Some(h * 60 + m)
+}
+
+/// Check whether `now_minutes` (`0..1440`) falls within `[start, end]` (`HH:MM`).
+/// Supports overnight ranges such as `22:00`..`07:00`.
+pub fn time_in_range(now_minutes: u16, start: &str, end: &str) -> bool {
+    let (Some(s), Some(e)) = (parse_time_minutes(start), parse_time_minutes(end)) else {
+        return false;
+    };
+    if s <= e {
+        now_minutes >= s && now_minutes <= e
+    } else {
+        now_minutes >= s || now_minutes <= e
+    }
 }
 
 /// Validate a 24-hour `HH:MM` string and normalize to zero-padded `HH:MM`.
@@ -468,6 +683,7 @@ mod tests {
             DeviceTarget::Specific {
                 ids: vec![0, 3],
                 zones: vec![],
+                device_names: vec![],
             }
         );
     }
@@ -499,10 +715,8 @@ mod tests {
 
         let target = DeviceTarget::Specific {
             ids: vec![],
-            zones: vec![ZoneTarget {
-                device_id: 3,
-                zone_id: 1,
-            }],
+            zones: vec![ZoneTarget::new(3, 1)],
+            device_names: vec![],
         };
         assert_eq!(target.summary(&devices), "#3 · JARGB_V2_1");
 
@@ -514,6 +728,8 @@ mod tests {
                     hex: "EF4444".into(),
                     percent: 100,
                     turn_off: false,
+                    device_name: None,
+                    zone_name: None,
                 },
                 ZoneColorAssignment {
                     device_id: 3,
@@ -521,6 +737,8 @@ mod tests {
                     hex: "06B6D4".into(),
                     percent: 80,
                     turn_off: false,
+                    device_name: None,
+                    zone_name: None,
                 },
             ],
         };
@@ -546,6 +764,11 @@ mod tests {
                 percent: 85,
             },
             device_target: DeviceTarget::All,
+            conditions: vec![],
+            stop_on_match: false,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: 0,
         };
         let encoded = serde_json::to_string(&rule).expect("serialize wallpaper rule");
         let decoded: Rule = serde_json::from_str(&encoded).expect("deserialize wallpaper rule");
@@ -558,5 +781,43 @@ mod tests {
             percent: 90,
         };
         assert_eq!(flow_action.summary(), "Wallpaper · Color Flow · 90%");
+    }
+
+    #[test]
+    fn time_in_range_handles_daytime_and_overnight() {
+        assert!(time_in_range(9 * 60, "08:00", "17:00"));
+        assert!(!time_in_range(18 * 60, "08:00", "17:00"));
+        assert!(time_in_range(23 * 60, "22:00", "07:00"));
+        assert!(time_in_range(2 * 60, "22:00", "07:00"));
+        assert!(!time_in_range(12 * 60, "22:00", "07:00"));
+        assert!(!time_in_range(12 * 60, "invalid", "07:00"));
+    }
+
+    #[test]
+    fn rule_conditions_and_options_roundtrip_and_default() {
+        let legacy = r#"{
+            "id": "old",
+            "name": "Legacy Proc",
+            "enabled": true,
+            "triggers": [{ "type": "ProcessStart", "process_name": "steam" }],
+            "action": { "type": "TurnOff" }
+        }"#;
+        let parsed: Rule = serde_json::from_str(legacy).expect("parse legacy");
+        assert!(parsed.conditions.is_empty());
+        assert!(!parsed.stop_on_match);
+        assert!(!parsed.run_on_startup);
+        assert_eq!(parsed.delay_secs, 0);
+        assert_eq!(parsed.cooldown_secs, 0);
+        assert_eq!(
+            parsed.triggers[0],
+            Trigger::ProcessStart {
+                process_name: "steam".into(),
+                match_mode: ProcessMatchMode::Exact,
+            }
+        );
+
+        let restore = RgbAction::RestorePrevious;
+        let enc = serde_json::to_string(&restore).unwrap();
+        assert_eq!(serde_json::from_str::<RgbAction>(&enc).unwrap(), restore);
     }
 }
