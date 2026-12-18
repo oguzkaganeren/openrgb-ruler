@@ -89,6 +89,10 @@ fn should_dedup(event: &Trigger) -> bool {
             | Trigger::Suspend
             | Trigger::Resume
             | Trigger::WallpaperChanged
+            | Trigger::PowerAc
+            | Trigger::PowerBattery
+            | Trigger::ThemeDark
+            | Trigger::ThemeLight
     )
 }
 
@@ -173,6 +177,50 @@ trait Login1Manager {
     ) -> zbus::Result<zbus::zvariant::OwnedFd>;
 }
 
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower"
+)]
+trait UPower {
+    #[zbus(property)]
+    fn on_battery(&self) -> zbus::Result<bool>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower.Device",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower/devices/DisplayDevice"
+)]
+trait UPowerDevice {
+    #[zbus(property)]
+    fn percentage(&self) -> zbus::Result<f64>;
+
+    #[zbus(property)]
+    fn is_present(&self) -> zbus::Result<bool>;
+
+    /// 2 = Battery in UPower spec.
+    #[zbus(property, name = "Type")]
+    fn device_type(&self) -> zbus::Result<u32>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.portal.Settings",
+    default_service = "org.freedesktop.portal.Desktop",
+    default_path = "/org/freedesktop/portal/desktop"
+)]
+trait PortalSettings {
+    #[zbus(signal)]
+    fn setting_changed(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: zbus::zvariant::Value<'_>,
+    ) -> zbus::Result<()>;
+
+    fn read(&self, namespace: &str, key: &str) -> zbus::Result<zbus::zvariant::OwnedValue>;
+}
+
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Spawn all background watcher tasks. Called once at app startup.
@@ -200,7 +248,7 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
     }
 
     {
-        let bus = system_bus;
+        let bus = system_bus.clone();
         let r = rules.clone();
         let tx = event_tx.clone();
         tokio::spawn(async move {
@@ -208,6 +256,26 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
                 sleep_watcher(bus.clone(), r.clone(), tx.clone())
             })
             .await;
+        });
+    }
+
+    {
+        let bus = system_bus;
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("UPower", || {
+                upower_watcher(bus.clone(), r.clone(), tx.clone())
+            })
+            .await;
+        });
+    }
+
+    {
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("PortalTheme", || theme_watcher(r.clone(), tx.clone())).await;
         });
     }
 
@@ -561,6 +629,11 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::Suspend, Trigger::Suspend) => true,
         (Trigger::Resume, Trigger::Resume) => true,
         (Trigger::WallpaperChanged, Trigger::WallpaperChanged) => true,
+        (Trigger::PowerAc, Trigger::PowerAc) => true,
+        (Trigger::PowerBattery, Trigger::PowerBattery) => true,
+        (Trigger::BatteryLow { threshold: a }, Trigger::BatteryLow { threshold: b }) => a == b,
+        (Trigger::ThemeDark, Trigger::ThemeDark) => true,
+        (Trigger::ThemeLight, Trigger::ThemeLight) => true,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
             Trigger::ProcessStart {
@@ -850,6 +923,147 @@ async fn sleep_watcher_inner(
         } else {
             inhibitor = acquire_sleep_inhibitor(&proxy).await;
             evaluate_trigger(&Trigger::Resume, &rules, &event_tx).await;
+        }
+    }
+
+    Ok(())
+}
+
+// ── DBus: UPower (AC / Battery / Low Battery) ────────────────────────────────
+
+async fn upower_watcher(
+    system_bus: SharedSystemBus,
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let connection = get_system_connection(&system_bus).await?;
+    let res = upower_watcher_inner(&connection, rules, event_tx).await;
+    if res.is_err() {
+        invalidate_system_connection(&system_bus, &connection).await;
+    }
+    res
+}
+
+async fn upower_watcher_inner(
+    connection: &zbus::Connection,
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let upower = UPowerProxy::new(connection).await?;
+    let display = UPowerDeviceProxy::new(connection).await?;
+
+    let mut on_battery_stream = upower.receive_on_battery_changed().await;
+    let mut pct_stream = display.receive_percentage_changed().await;
+
+    let mut prev_on_battery: Option<bool> = None;
+    let mut low_fired: HashSet<u8> = HashSet::new();
+    let has_battery = display.is_present().await.unwrap_or(false)
+        && display.device_type().await.unwrap_or(0) == 2;
+
+    loop {
+        tokio::select! {
+            Some(change) = on_battery_stream.next() => {
+                if let Ok(on_bat) = change.get().await {
+                    let was = prev_on_battery.replace(on_bat);
+                    if !on_bat {
+                        low_fired.clear();
+                    }
+                    if was.is_some() && was != Some(on_bat) {
+                        let trigger = if on_bat {
+                            Trigger::PowerBattery
+                        } else {
+                            Trigger::PowerAc
+                        };
+                        evaluate_trigger(&trigger, &rules, &event_tx).await;
+                    }
+                }
+            }
+            Some(change) = pct_stream.next() => {
+                if !has_battery || prev_on_battery != Some(true) {
+                    continue;
+                }
+                let Ok(pct) = change.get().await else { continue };
+                let pct_u8 = pct.round().clamp(0.0, 100.0) as u8;
+                let thresholds: Vec<u8> = {
+                    let Ok(guard) = rules.read() else { continue };
+                    let mut set = HashSet::new();
+                    for r in guard.iter().filter(|r| r.enabled) {
+                        for t in &r.triggers {
+                            if let Trigger::BatteryLow { threshold } = t {
+                                set.insert(*threshold);
+                            }
+                        }
+                    }
+                    set.into_iter().collect()
+                };
+                for threshold in thresholds {
+                    if pct_u8 <= threshold {
+                        if low_fired.insert(threshold) {
+                            evaluate_trigger(
+                                &Trigger::BatteryLow { threshold },
+                                &rules,
+                                &event_tx,
+                            )
+                            .await;
+                        }
+                    } else if pct_u8 > threshold.saturating_add(2) {
+                        low_fired.remove(&threshold);
+                    }
+                }
+            }
+            else => break,
+        }
+    }
+
+    Ok(())
+}
+
+// ── DBus: XDG Desktop Portal Settings (Dark / Light theme) ───────────────────
+
+fn parse_color_scheme_value(val: &zbus::zvariant::Value<'_>) -> Option<u32> {
+    match val {
+        zbus::zvariant::Value::U32(v) => Some(*v),
+        zbus::zvariant::Value::Value(inner) => parse_color_scheme_value(inner),
+        _ => None,
+    }
+}
+
+async fn theme_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let connection = zbus::Connection::session().await?;
+    let proxy = PortalSettingsProxy::new(&connection).await?;
+    let mut stream = proxy.receive_setting_changed().await?;
+
+    let mut prev_scheme: Option<u32> = proxy
+        .read("org.freedesktop.appearance", "color-scheme")
+        .await
+        .ok()
+        .and_then(|v| {
+            let val: zbus::zvariant::Value<'_> = v.into();
+            parse_color_scheme_value(&val)
+        });
+
+    while let Some(signal) = stream.next().await {
+        let Ok(args) = signal.args() else { continue };
+        if *args.namespace() != "org.freedesktop.appearance" || *args.key() != "color-scheme" {
+            continue;
+        }
+        let Some(scheme) = parse_color_scheme_value(args.value()) else {
+            continue;
+        };
+        let was = prev_scheme.replace(scheme);
+        if was == Some(scheme) {
+            continue;
+        }
+        match scheme {
+            1 => evaluate_trigger(&Trigger::ThemeDark, &rules, &event_tx).await,
+            2 => evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await,
+            0 if was == Some(1) => {
+                evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await
+            }
+            _ => {}
         }
     }
 

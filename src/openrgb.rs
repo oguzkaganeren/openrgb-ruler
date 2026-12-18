@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::config;
 use crate::model::{
     DeviceTarget, RgbAction, RgbDevice, RgbZone, WallpaperColorMode, ZoneColorAssignment,
-    ZoneTarget, format_rgb_hex, parse_hex_rgb, scale_rgb_brightness,
+    ZoneTarget, format_rgb_hex, map_percent_to_range, parse_hex_rgb, scale_rgb_brightness,
 };
 use crate::wallpaper::{self, WallpaperPalette};
 
@@ -38,6 +38,7 @@ const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_UPDATE_MODE: u32 = 1101;
 
 // OpenRGB mode flags & color modes
+const MODE_FLAG_HAS_SPEED: u32 = 1 << 0;
 const MODE_FLAG_HAS_BRIGHTNESS: u32 = 1 << 4;
 const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
 const MODE_FLAG_HAS_MODE_SPECIFIC_COLOR: u32 = 1 << 6;
@@ -155,9 +156,17 @@ fn execute_action_inner(
     if let RgbAction::MatchWallpaper {
         mode: WallpaperColorMode::Flow,
         percent,
+        flow_speed_ms,
+        flow_fps,
     } = action
     {
-        return start_wallpaper_flow(*percent, target, force_mode_update);
+        return start_wallpaper_flow(
+            *percent,
+            *flow_speed_ms,
+            *flow_fps,
+            target,
+            force_mode_update,
+        );
     }
 
     let mut guard = backend()
@@ -534,7 +543,7 @@ impl OpenRgbBackend {
 
         // Validate hex colors before touching the wire
         let parsed_color = match action {
-            RgbAction::SetColor { hex, percent } => {
+            RgbAction::SetColor { hex, percent, .. } => {
                 let (r, g, b) = parse_hex_rgb(hex)
                     .ok_or_else(|| format!("Invalid hex color: {hex}"))?;
                 let rgb = if *percent >= 100 {
@@ -585,9 +594,11 @@ impl OpenRgbBackend {
         };
 
         let saved_sizes = config::load_zone_sizes();
+        let capture_snap = !matches!(action, RgbAction::Flash { .. });
+        let my_gen = FLOW_GENERATION.load(Ordering::SeqCst);
         let mut captured_snapshot: Option<Vec<ControllerSnapshot>> = None;
         let result = self.with_reconnect(|client| {
-            if captured_snapshot.is_none() {
+            if capture_snap && captured_snapshot.is_none() {
                 if let Ok(snaps) = capture_all_snapshots_sdk(client) {
                     captured_snapshot = Some(snaps);
                 }
@@ -648,9 +659,21 @@ impl OpenRgbBackend {
                 client.flush()?;
                 Ok(())
             }
-            RgbAction::SetColor { .. } => {
+            RgbAction::SetColor { transition_ms, .. } => {
                 let (r, g, b) = parsed_color.expect("validated above");
                 let resolved = resolve_targets(client, target)?;
+                if *transition_ms > 0 && !resolved.whole_devices.is_empty() && resolved.device_zones.is_empty() {
+                    apply_fade_color_sdk(
+                        client,
+                        &resolved.whole_devices,
+                        (r, g, b),
+                        *transition_ms,
+                        force_mode_update,
+                        my_gen,
+                        &saved_sizes,
+                    )?;
+                    return Ok(());
+                }
                 for id in resolved.whole_devices {
                     let ctrl = client.request_controller_data(id)?;
                     let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, &saved_sizes)?;
@@ -772,7 +795,7 @@ impl OpenRgbBackend {
                 client.flush()?;
                 Ok(())
             }
-            RgbAction::MatchWallpaper { mode, percent } => {
+            RgbAction::MatchWallpaper { mode, percent, .. } => {
                 let palette = wallpaper_palette.as_ref().expect("resolved above");
                 apply_wallpaper_palette_sdk(
                     client,
@@ -781,6 +804,47 @@ impl OpenRgbBackend {
                     *percent,
                     target,
                     force_mode_update,
+                    &saved_sizes,
+                )
+            }
+            RgbAction::SetMode {
+                mode_name,
+                hex,
+                percent,
+                speed,
+            } => {
+                let resolved = resolve_targets(client, target)?;
+                apply_hardware_mode_sdk(
+                    client,
+                    &resolved.whole_devices,
+                    mode_name,
+                    hex.as_deref(),
+                    *percent,
+                    *speed,
+                    &saved_sizes,
+                )
+            }
+            RgbAction::Flash {
+                hex,
+                percent,
+                count,
+                duration_ms,
+            } => {
+                let (r, g, b) = parse_hex_rgb(hex)
+                    .ok_or_else(|| SdkError::Logical(format!("Invalid hex color: {hex}")))?;
+                let rgb = if *percent >= 100 {
+                    (r, g, b)
+                } else {
+                    scale_rgb_brightness(r, g, b, *percent)
+                };
+                let resolved = resolve_targets(client, target)?;
+                apply_flash_sdk(
+                    client,
+                    &resolved,
+                    rgb,
+                    *count,
+                    *duration_ms,
+                    my_gen,
                     &saved_sizes,
                 )
             }
@@ -935,10 +999,300 @@ fn apply_wallpaper_palette_sdk(
     Ok(())
 }
 
+// ── Smooth Transitions, Hardware Modes & Notification Flash ──────────────────
+
+const FADE_STEP_INTERVAL: Duration = Duration::from_millis(40); // ~25 FPS
+const MODE_SPECIFIC_MIN_INTERVAL: Duration = Duration::from_millis(500); // max 2 Hz to protect SMBus/EEPROM
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let mix = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn representative_controller_rgb(ctrl: &SdkController) -> (u8, u8, u8) {
+    if let Some([r, g, b, _]) = ctrl.led_colors.first().copied() {
+        return (r, g, b);
+    }
+    if let Ok(idx) = usize::try_from(ctrl.active_mode) {
+        if let Some(mode) = ctrl.modes.get(idx) {
+            if let Some([r, g, b, _]) = mode.colors.first().copied() {
+                return (r, g, b);
+            }
+        }
+    }
+    (0, 0, 0)
+}
+
+fn apply_fade_color_sdk(
+    client: &mut SdkClient,
+    device_ids: &[u32],
+    target_rgb: (u8, u8, u8),
+    transition_ms: u32,
+    force_mode_update: bool,
+    my_gen: u64,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<(), SdkError> {
+    let duration_ms = transition_ms.clamp(100, 10_000) as u64;
+    let steps = (duration_ms / FADE_STEP_INTERVAL.as_millis() as u64).max(2);
+
+    struct FadeDevice {
+        id: u32,
+        start_rgb: (u8, u8, u8),
+        slot: FlowSlot,
+        last_mode_write: Option<Instant>,
+    }
+
+    let mut devices = Vec::with_capacity(device_ids.len());
+    for &id in device_ids {
+        let ctrl = client.request_controller_data(id)?;
+        let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+        let start_rgb = representative_controller_rgb(&ctrl);
+        let Some(mode_idx) = select_mode_for_direct_animation(&ctrl) else {
+            apply_set_color(
+                client,
+                id,
+                &ctrl,
+                target_rgb.0,
+                target_rgb.1,
+                target_rgb.2,
+                force_mode_update,
+            )?;
+            continue;
+        };
+        let mut mode = ctrl.modes[mode_idx].clone();
+        if (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0
+            && mode.brightness_max > mode.brightness_min
+            && mode.brightness != mode.brightness_max
+        {
+            mode.brightness = mode.brightness_max;
+        }
+        if (mode.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0 && ctrl.num_leds > 0 {
+            if force_mode_update
+                || ctrl.active_mode != mode_idx as i32
+                || mode.color_mode != MODE_COLORS_PER_LED
+            {
+                mode.color_mode = MODE_COLORS_PER_LED;
+                client.update_mode(id, mode_idx as i32, &mode)?;
+            }
+            devices.push(FadeDevice {
+                id,
+                start_rgb,
+                slot: FlowSlot::PerLedDevice {
+                    device_id: id,
+                    num_leds: ctrl.num_leds,
+                },
+                last_mode_write: None,
+            });
+        } else if (mode.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0 {
+            mode.color_mode = MODE_COLORS_MODE_SPECIFIC;
+            if mode.colors.is_empty() {
+                mode.colors.push([start_rgb.0, start_rgb.1, start_rgb.2, 0]);
+            }
+            devices.push(FadeDevice {
+                id,
+                start_rgb,
+                slot: FlowSlot::ModeSpecificDevice {
+                    device_id: id,
+                    mode_idx: mode_idx as i32,
+                    mode_template: mode,
+                },
+                last_mode_write: None,
+            });
+        }
+    }
+
+    for step in 1..=steps {
+        if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+            break;
+        }
+        let is_final = step == steps;
+        let t = if is_final {
+            1.0
+        } else {
+            smoothstep(step as f32 / steps as f32)
+        };
+        let now = Instant::now();
+        for dev in &mut devices {
+            let (r, g, b) = lerp_rgb(dev.start_rgb, target_rgb, t);
+            match &dev.slot {
+                FlowSlot::PerLedDevice { num_leds, .. } => {
+                    client.update_leds(dev.id, *num_leds, [r, g, b, 0])?;
+                }
+                FlowSlot::ModeSpecificDevice {
+                    mode_idx,
+                    mode_template,
+                    ..
+                } => {
+                    let allow = is_final
+                        || dev
+                            .last_mode_write
+                            .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(250));
+                    if allow {
+                        let mut mode = mode_template.clone();
+                        for c in &mut mode.colors {
+                            *c = [r, g, b, 0];
+                        }
+                        client.update_mode(dev.id, *mode_idx, &mode)?;
+                        dev.last_mode_write = Some(now);
+                    }
+                }
+                FlowSlot::PerLedZone { .. } => {}
+            }
+        }
+        client.flush()?;
+        if !is_final {
+            thread::sleep(FADE_STEP_INTERVAL);
+        }
+    }
+    Ok(())
+}
+
+fn apply_hardware_mode_sdk(
+    client: &mut SdkClient,
+    device_ids: &[u32],
+    mode_name: &str,
+    hex: Option<&str>,
+    percent: u8,
+    speed: Option<u8>,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<(), SdkError> {
+    let requested = mode_name.trim();
+    if requested.is_empty() {
+        return Err(SdkError::Logical("Mode name cannot be empty".into()));
+    }
+    let parsed_rgb = match hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => {
+            let (r, g, b) = parse_hex_rgb(h)
+                .ok_or_else(|| SdkError::Logical(format!("Invalid hex color: {h}")))?;
+            Some(if percent >= 100 {
+                (r, g, b)
+            } else {
+                scale_rgb_brightness(r, g, b, percent)
+            })
+        }
+        None => None,
+    };
+
+    let mut applied = 0usize;
+    for &id in device_ids {
+        let ctrl = client.request_controller_data(id)?;
+        let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+        let mode_idx = ctrl
+            .modes
+            .iter()
+            .position(|m| m.name.trim().eq_ignore_ascii_case(requested))
+            .or_else(|| {
+                let req_lower = requested.to_ascii_lowercase();
+                ctrl.modes
+                    .iter()
+                    .position(|m| m.name.to_ascii_lowercase().contains(&req_lower))
+            });
+        let Some(mode_idx) = mode_idx else {
+            continue;
+        };
+        let mut mode = ctrl.modes[mode_idx].clone();
+        if let Some(spd) = speed {
+            if (mode.flags & MODE_FLAG_HAS_SPEED) != 0 {
+                mode.speed = map_percent_to_range(spd, mode.speed_min, mode.speed_max);
+            }
+        }
+        if (mode.flags & MODE_FLAG_HAS_BRIGHTNESS) != 0 {
+            mode.brightness =
+                map_percent_to_range(percent, mode.brightness_min, mode.brightness_max);
+        }
+        if let Some((r, g, b)) = parsed_rgb {
+            if (mode.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR) != 0 {
+                mode.color_mode = MODE_COLORS_MODE_SPECIFIC;
+                let min_len = (mode.colors_min as usize).max(1);
+                if mode.colors.len() < min_len {
+                    mode.colors.resize(min_len, [r, g, b, 0]);
+                } else {
+                    for c in &mut mode.colors {
+                        *c = [r, g, b, 0];
+                    }
+                }
+            }
+        }
+        client.update_mode(id, mode_idx as i32, &mode)?;
+        if let Some((r, g, b)) = parsed_rgb {
+            if (mode.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
+                && mode.color_mode == MODE_COLORS_PER_LED
+                && ctrl.num_leds > 0
+            {
+                client.update_leds(id, ctrl.num_leds, [r, g, b, 0])?;
+            }
+        }
+        applied += 1;
+    }
+
+    if applied == 0 && !device_ids.is_empty() {
+        return Err(SdkError::Logical(format!(
+            "No targeted device supports mode \"{requested}\""
+        )));
+    }
+    client.flush()?;
+    Ok(())
+}
+
+fn apply_flash_sdk(
+    client: &mut SdkClient,
+    resolved: &ResolvedTargets,
+    rgb: (u8, u8, u8),
+    count: u8,
+    duration_ms: u32,
+    my_gen: u64,
+    saved_sizes: &BTreeMap<String, u32>,
+) -> Result<(), SdkError> {
+    let pre_snapshot = capture_all_snapshots_sdk(client)?;
+    let pulses = count.clamp(1, 10) as usize;
+    let half_ms = (duration_ms.clamp(150, 3000) / 2).max(60) as u64;
+    let mut controllers: Vec<(u32, SdkController)> = Vec::new();
+    for &id in &resolved.whole_devices {
+        let ctrl = client.request_controller_data(id)?;
+        let ctrl = maybe_restore_saved_zone_sizes(client, id, ctrl, saved_sizes)?;
+        controllers.push((id, ctrl));
+    }
+
+    let mut interrupted = false;
+    for _ in 0..pulses {
+        if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+            interrupted = true;
+            break;
+        }
+        for (id, ctrl) in &controllers {
+            apply_set_color(client, *id, ctrl, rgb.0, rgb.1, rgb.2, false)?;
+        }
+        client.flush()?;
+        thread::sleep(Duration::from_millis(half_ms));
+
+        if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+            interrupted = true;
+            break;
+        }
+        for (id, ctrl) in &controllers {
+            apply_turn_off(client, *id, ctrl, false)?;
+        }
+        client.flush()?;
+        thread::sleep(Duration::from_millis(half_ms));
+    }
+
+    if !interrupted {
+        restore_snapshots_sdk(client, &pre_snapshot)?;
+    }
+    Ok(())
+}
+
 // ── Smooth Wallpaper Color Flow Animator ──────────────────────────────────────
 
-const FLOW_FRAME_INTERVAL: Duration = Duration::from_millis(50); // 20 FPS
-const FLOW_SECONDS_PER_COLOR: f32 = 3.5;
 const FLOW_ZONE_PHASE_OFFSET: f32 = 0.35;
 
 #[derive(Clone, Debug)]
@@ -1159,7 +1513,8 @@ fn prepare_flow_slots_sdk(
     }
 
     // Apply initial frame immediately so the user sees instant feedback.
-    render_flow_frame_sdk(client, &slots, keyframes, 0.0)?;
+    let mut initial_state = vec![(None, None); slots.len()];
+    render_flow_frame_sdk(client, &slots, keyframes, 0.0, &mut initial_state)?;
     Ok(slots)
 }
 
@@ -1168,7 +1523,10 @@ fn render_flow_frame_sdk(
     slots: &[FlowSlot],
     keyframes: &[(u8, u8, u8)],
     base_phase: f32,
+    mode_specific_state: &mut [(Option<Instant>, Option<(u8, u8, u8)>)],
 ) -> Result<(), SdkError> {
+    let now = Instant::now();
+    let mut wrote_any = false;
     for (slot_idx, slot) in slots.iter().enumerate() {
         let phase = base_phase + (slot_idx as f32) * FLOW_ZONE_PHASE_OFFSET;
         let (r, g, b) = sample_flow_color(keyframes, phase);
@@ -1178,6 +1536,7 @@ fn render_flow_frame_sdk(
                 num_leds,
             } => {
                 client.update_leds(*device_id, *num_leds, [r, g, b, 0])?;
+                wrote_any = true;
             }
             FlowSlot::PerLedZone {
                 device_id,
@@ -1185,26 +1544,43 @@ fn render_flow_frame_sdk(
                 num_leds,
             } => {
                 client.update_zone_leds(*device_id, *zone_id, *num_leds, [r, g, b, 0])?;
+                wrote_any = true;
             }
             FlowSlot::ModeSpecificDevice {
                 device_id,
                 mode_idx,
                 mode_template,
             } => {
+                // Throttle ModeSpecific UPDATE_MODE calls to <= 2 Hz and skip unchanged colors
+                // to protect sensitive SMBus/EEPROM motherboard & RAM controllers.
+                if let Some((last_time, last_rgb)) = mode_specific_state.get_mut(slot_idx) {
+                    let too_soon = last_time
+                        .is_some_and(|t| now.duration_since(t) < MODE_SPECIFIC_MIN_INTERVAL);
+                    if too_soon || *last_rgb == Some((r, g, b)) {
+                        continue;
+                    }
+                    *last_time = Some(now);
+                    *last_rgb = Some((r, g, b));
+                }
                 let mut mode = mode_template.clone();
                 for c in &mut mode.colors {
                     *c = [r, g, b, 0];
                 }
                 client.update_mode(*device_id, *mode_idx, &mode)?;
+                wrote_any = true;
             }
         }
     }
-    client.flush()?;
+    if wrote_any {
+        client.flush()?;
+    }
     Ok(())
 }
 
 fn start_wallpaper_flow(
     percent: u8,
+    flow_speed_ms: u32,
+    flow_fps: u8,
     target: &DeviceTarget,
     force_mode_update: bool,
 ) -> Result<(), String> {
@@ -1212,6 +1588,9 @@ fn start_wallpaper_flow(
     let keyframes = build_flow_keyframes(&palette, percent);
     let my_gen = FLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let saved_sizes = config::load_zone_sizes();
+    let fps = flow_fps.clamp(1, 60) as u64;
+    let frame_interval = Duration::from_millis((1000 / fps).max(16));
+    let seconds_per_color = flow_speed_ms.clamp(500, 30_000) as f32 / 1000.0;
 
     let slots = {
         let mut guard = backend()
@@ -1240,6 +1619,8 @@ fn start_wallpaper_flow(
                         &RgbAction::MatchWallpaper {
                             mode: WallpaperColorMode::Palette,
                             percent,
+                            flow_speed_ms,
+                            flow_fps,
                         },
                         target,
                     )
@@ -1259,13 +1640,14 @@ fn start_wallpaper_flow(
         .name("openrgb-flow".to_string())
         .spawn(move || {
             let start = Instant::now();
+            let mut mode_specific_state = vec![(None, None); slots.len()];
             loop {
-                thread::sleep(FLOW_FRAME_INTERVAL);
+                thread::sleep(frame_interval);
                 if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
                     break;
                 }
                 let elapsed = start.elapsed().as_secs_f32();
-                let base_phase = elapsed / FLOW_SECONDS_PER_COLOR;
+                let base_phase = elapsed / seconds_per_color;
 
                 let frame_res = {
                     let Ok(mut guard) = backend().lock() else {
@@ -1275,7 +1657,13 @@ fn start_wallpaper_flow(
                         break;
                     }
                     guard.with_reconnect(|client| {
-                        render_flow_frame_sdk(client, &slots, &keyframes, base_phase)
+                        render_flow_frame_sdk(
+                            client,
+                            &slots,
+                            &keyframes,
+                            base_phase,
+                            &mut mode_specific_state,
+                        )
                     })
                 };
 
@@ -2399,7 +2787,10 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
     if matches!(action, RgbAction::RestorePrevious) {
         return Err("Restore Previous State requires the OpenRGB SDK server".into());
     }
-    if let RgbAction::MatchWallpaper { mode, percent } = action {
+    if matches!(action, RgbAction::Flash { .. }) {
+        return Err("Flash notification action requires the OpenRGB SDK server".into());
+    }
+    if let RgbAction::MatchWallpaper { mode, percent, .. } = action {
         let palette = wallpaper::current_wallpaper_palette()?;
         if *mode == WallpaperColorMode::Palette {
             if let DeviceTarget::Specific { ids, zones, .. } = target {
@@ -2444,6 +2835,7 @@ fn execute_action_cli(action: &RgbAction, target: &DeviceTarget) -> Result<(), S
             &RgbAction::SetColor {
                 hex: palette.color_for_mode(*mode).to_string(),
                 percent: *percent,
+                transition_ms: 0,
             },
             target,
         );
@@ -2621,7 +3013,7 @@ fn parse_profiles_output(stdout: &str) -> Vec<String> {
 fn action_to_args(action: &RgbAction) -> Vec<String> {
     match action {
         RgbAction::TurnOff => vec!["-m".to_string(), "Off".to_string()],
-        RgbAction::SetColor { hex, percent } => {
+        RgbAction::SetColor { hex, percent, .. } => {
             let scaled_hex = format_scaled_hex(hex, *percent);
             vec![
                 "-m".to_string(),
@@ -2632,7 +3024,21 @@ fn action_to_args(action: &RgbAction) -> Vec<String> {
         }
         RgbAction::SetZoneColors { .. }
         | RgbAction::MatchWallpaper { .. }
-        | RgbAction::RestorePrevious => Vec::new(),
+        | RgbAction::RestorePrevious
+        | RgbAction::Flash { .. } => Vec::new(),
+        RgbAction::SetMode {
+            mode_name,
+            hex,
+            percent,
+            ..
+        } => {
+            let mut args = vec!["-m".to_string(), mode_name.clone()];
+            if let Some(h) = hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                args.push("-c".to_string());
+                args.push(format_scaled_hex(h, *percent));
+            }
+            args
+        }
         RgbAction::LoadProfile { name } => vec!["-p".to_string(), name.clone()],
     }
 }
@@ -2710,6 +3116,7 @@ mod tests {
         let args = action_to_args(&RgbAction::SetColor {
             hex: "FF8040".into(),
             percent: 50,
+            transition_ms: 0,
         });
         assert_eq!(args, vec!["-m", "Static", "-c", "7F4020"]);
 
@@ -2721,9 +3128,18 @@ mod tests {
         });
         assert_eq!(args_profile, vec!["-p", "Gaming"]);
 
+        let args_mode = action_to_args(&RgbAction::SetMode {
+            mode_name: "Breathing".into(),
+            hex: Some("FF0000".into()),
+            percent: 100,
+            speed: Some(50),
+        });
+        assert_eq!(args_mode, vec!["-m", "Breathing", "-c", "FF0000"]);
+
         let args_short = action_to_args(&RgbAction::SetColor {
             hex: "abc".into(),
             percent: 50,
+            transition_ms: 0,
         });
         assert_eq!(args_short, vec!["-m", "Static", "-c", "ABC"]);
     }

@@ -61,6 +61,15 @@ cargo build --release
 
 # Start minimized to system tray
 ./target/release/openrgb-ruler --tray
+
+# Trigger actions via CLI (forwards to the running instance, or executes directly)
+./target/release/openrgb-ruler --run-rule "Gaming"
+./target/release/openrgb-ruler --profile "Night"
+./target/release/openrgb-ruler --color 06B6D4 --brightness 80
+./target/release/openrgb-ruler --sync-wallpaper
+./target/release/openrgb-ruler --off
+./target/release/openrgb-ruler --export rules-backup.json
+./target/release/openrgb-ruler --import rules-backup.json
 ```
 
 ## Rules Config & Environment Variables

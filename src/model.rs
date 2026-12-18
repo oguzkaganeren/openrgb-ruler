@@ -12,6 +12,38 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+pub fn default_flow_speed_ms() -> u32 {
+    3500
+}
+
+fn is_default_flow_speed_ms(v: &u32) -> bool {
+    *v == 3500
+}
+
+pub fn default_flow_fps() -> u8 {
+    20
+}
+
+fn is_default_flow_fps(v: &u8) -> bool {
+    *v == 20
+}
+
+fn default_flash_count() -> u8 {
+    3
+}
+
+fn default_flash_duration_ms() -> u32 {
+    600
+}
+
+fn default_battery_threshold() -> u8 {
+    20
+}
+
 fn is_default_match_mode(m: &ProcessMatchMode) -> bool {
     *m == ProcessMatchMode::Exact
 }
@@ -349,6 +381,19 @@ pub enum Trigger {
     TimeOfDay { time: String, days: Vec<u8> },
     /// Fired when the desktop wallpaper (or solid background color) changes.
     WallpaperChanged,
+    /// Fired when the system switches to AC power (UPower).
+    PowerAc,
+    /// Fired when the system switches to battery power (UPower).
+    PowerBattery,
+    /// Fired when battery percentage drops to or below `threshold` while discharging.
+    BatteryLow {
+        #[serde(default = "default_battery_threshold")]
+        threshold: u8,
+    },
+    /// Fired when the desktop color scheme switches to dark (`org.freedesktop.portal.Settings`).
+    ThemeDark,
+    /// Fired when the desktop color scheme switches to light (`org.freedesktop.portal.Settings`).
+    ThemeLight,
 }
 
 impl Trigger {
@@ -403,6 +448,11 @@ impl Trigger {
                 }
             }
             Trigger::WallpaperChanged => "Wallpaper Changed".to_string(),
+            Trigger::PowerAc => "AC Power Connected".to_string(),
+            Trigger::PowerBattery => "On Battery Power".to_string(),
+            Trigger::BatteryLow { threshold } => format!("Battery Low (≤{threshold}%)"),
+            Trigger::ThemeDark => "System Theme: Dark".to_string(),
+            Trigger::ThemeLight => "System Theme: Light".to_string(),
         }
     }
 }
@@ -475,30 +525,75 @@ impl WallpaperColorMode {
 #[serde(tag = "type")]
 pub enum RgbAction {
     TurnOff,
-    SetColor { hex: String, percent: u8 },
-    SetZoneColors { assignments: Vec<ZoneColorAssignment> },
-    LoadProfile { name: String },
+    SetColor {
+        hex: String,
+        percent: u8,
+        /// Optional smooth fade transition duration in milliseconds (`0` = instant).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        transition_ms: u32,
+    },
+    SetZoneColors {
+        assignments: Vec<ZoneColorAssignment>,
+    },
+    LoadProfile {
+        name: String,
+    },
     /// Extract colors from the current desktop wallpaper and apply them to targeted devices/zones.
     MatchWallpaper {
         #[serde(default)]
         mode: WallpaperColorMode,
         #[serde(default = "default_brightness")]
         percent: u8,
+        /// Milliseconds per color step when `mode == Flow` (default 3500).
+        #[serde(
+            default = "default_flow_speed_ms",
+            skip_serializing_if = "is_default_flow_speed_ms"
+        )]
+        flow_speed_ms: u32,
+        /// Target update rate in FPS when `mode == Flow` (default 20, clamped 1..=60).
+        #[serde(default = "default_flow_fps", skip_serializing_if = "is_default_flow_fps")]
+        flow_fps: u8,
     },
     /// Restore the RGB controller state captured right before the previous action ran.
     RestorePrevious,
+    /// Apply a built-in OpenRGB hardware effect mode (e.g. `Breathing`, `Spectrum Cycle`, `Rainbow`).
+    SetMode {
+        mode_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hex: Option<String>,
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        /// Optional mode speed as `0..=100` percentage mapped to controller `speed_min..=speed_max`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<u8>,
+    },
+    /// Briefly flash/pulse LEDs in a notification color, then restore the previous state.
+    Flash {
+        hex: String,
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        #[serde(default = "default_flash_count")]
+        count: u8,
+        #[serde(default = "default_flash_duration_ms")]
+        duration_ms: u32,
+    },
 }
 
 impl RgbAction {
     pub fn summary(&self) -> String {
         match self {
             RgbAction::TurnOff => "Turn Off LEDs".to_string(),
-            RgbAction::SetColor { hex, percent } => {
-                format!(
-                    "#{} · {}%",
-                    normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase()),
-                    percent
-                )
+            RgbAction::SetColor {
+                hex,
+                percent,
+                transition_ms,
+            } => {
+                let h = normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase());
+                if *transition_ms > 0 {
+                    format!("#{h} · {percent}% · fade {transition_ms}ms")
+                } else {
+                    format!("#{h} · {percent}%")
+                }
             }
             RgbAction::SetZoneColors { assignments } => {
                 let n = assignments.len();
@@ -518,10 +613,50 @@ impl RgbAction {
                 }
             }
             RgbAction::LoadProfile { name } => format!("Profile: {name}"),
-            RgbAction::MatchWallpaper { mode, percent } => {
-                format!("Wallpaper · {} · {}%", mode.label(), percent)
+            RgbAction::MatchWallpaper {
+                mode,
+                percent,
+                flow_speed_ms,
+                flow_fps,
+            } => {
+                if *mode == WallpaperColorMode::Flow
+                    && (*flow_speed_ms != default_flow_speed_ms()
+                        || *flow_fps != default_flow_fps())
+                {
+                    format!(
+                        "Wallpaper · {} · {percent}% ({:.1}s, {flow_fps}fps)",
+                        mode.label(),
+                        *flow_speed_ms as f32 / 1000.0
+                    )
+                } else {
+                    format!("Wallpaper · {} · {}%", mode.label(), percent)
+                }
             }
             RgbAction::RestorePrevious => "Restore Previous State".to_string(),
+            RgbAction::SetMode {
+                mode_name,
+                hex,
+                speed,
+                ..
+            } => {
+                let mut parts = vec![format!("Mode: {mode_name}")];
+                if let Some(h) = hex.as_deref().and_then(normalize_hex) {
+                    parts.push(format!("#{h}"));
+                }
+                if let Some(s) = speed {
+                    parts.push(format!("{s}% spd"));
+                }
+                parts.join(" · ")
+            }
+            RgbAction::Flash {
+                hex,
+                count,
+                duration_ms,
+                ..
+            } => {
+                let h = normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase());
+                format!("Flash #{h} · {count}× ({duration_ms}ms)")
+            }
         }
     }
 
@@ -578,6 +713,14 @@ pub fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {
 /// Format `(r, g, b)` into uppercase 6-char hex string (no `#`).
 pub fn format_rgb_hex(r: u8, g: u8, b: u8) -> String {
     format!("{r:02X}{g:02X}{b:02X}")
+}
+
+/// Map a `0..=100` percentage onto an OpenRGB controller range (`min..=max`),
+/// supporting inverted hardware ranges where `min > max`.
+pub fn map_percent_to_range(percent: u8, min: u32, max: u32) -> u32 {
+    let p = percent.min(100) as f64 / 100.0;
+    let val = min as f64 + (max as f64 - min as f64) * p;
+    val.round().clamp(0.0, u32::MAX as f64) as u32
 }
 
 /// Scale `(r, g, b)` by a brightness percentage `0..=100`.
@@ -762,6 +905,8 @@ mod tests {
             action: RgbAction::MatchWallpaper {
                 mode: WallpaperColorMode::Palette,
                 percent: 85,
+                flow_speed_ms: default_flow_speed_ms(),
+                flow_fps: default_flow_fps(),
             },
             device_target: DeviceTarget::All,
             conditions: vec![],
@@ -779,8 +924,38 @@ mod tests {
         let flow_action = RgbAction::MatchWallpaper {
             mode: WallpaperColorMode::Flow,
             percent: 90,
+            flow_speed_ms: default_flow_speed_ms(),
+            flow_fps: default_flow_fps(),
         };
         assert_eq!(flow_action.summary(), "Wallpaper · Color Flow · 90%");
+    }
+
+    #[test]
+    fn phase4_triggers_actions_and_range_mapping() {
+        assert_eq!(map_percent_to_range(0, 0, 100), 0);
+        assert_eq!(map_percent_to_range(50, 10, 30), 20);
+        assert_eq!(map_percent_to_range(100, 10, 30), 30);
+        // Inverted OpenRGB speed range (higher = slower)
+        assert_eq!(map_percent_to_range(0, 100, 0), 100);
+        assert_eq!(map_percent_to_range(75, 100, 0), 25);
+
+        let mode = RgbAction::SetMode {
+            mode_name: "Breathing".into(),
+            hex: Some("06b6d4".into()),
+            percent: 80,
+            speed: Some(60),
+        };
+        assert_eq!(mode.summary(), "Mode: Breathing · #06B6D4 · 60% spd");
+
+        let flash = RgbAction::Flash {
+            hex: "EF4444".into(),
+            percent: 100,
+            count: 3,
+            duration_ms: 500,
+        };
+        assert_eq!(flash.summary(), "Flash #EF4444 · 3× (500ms)");
+
+        assert_eq!(Trigger::BatteryLow { threshold: 15 }.label(), "Battery Low (≤15%)");
     }
 
     #[test]

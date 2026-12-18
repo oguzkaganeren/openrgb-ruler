@@ -41,6 +41,9 @@ pub enum TrayCmd {
     DisableAll,
     SyncWallpaper,
     TurnOffAll,
+    RunRule(String),
+    LoadProfile(String),
+    SetColor { hex: String, percent: u8 },
     Quit,
 }
 

@@ -12,7 +12,10 @@ use gpui_kit::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app_state::{self, SharedRules};
-use crate::model::{DeviceTarget, RgbAction, WallpaperColorMode};
+use crate::model::{
+    DeviceTarget, RgbAction, WallpaperColorMode, default_flow_fps, default_flow_speed_ms,
+    normalize_hex,
+};
 use crate::openrgb;
 use crate::tray::TrayCmd;
 use crate::watcher::WatcherEvent;
@@ -200,6 +203,8 @@ pub fn run_app(
                                     RgbAction::MatchWallpaper {
                                         mode: WallpaperColorMode::Vibrant,
                                         percent: 100,
+                                        flow_speed_ms: default_flow_speed_ms(),
+                                        flow_fps: default_flow_fps(),
                                     },
                                     DeviceTarget::All,
                                     cx,
@@ -216,6 +221,56 @@ pub fn run_app(
                                     DeviceTarget::All,
                                     cx,
                                 );
+                            }
+                            TrayCmd::RunRule(query) => {
+                                let handle = store_c.read(cx).rules.clone();
+                                let all = app_state::get_rules(&handle);
+                                if let Some(rule) = all.into_iter().find(|r| {
+                                    r.id == query || r.name.eq_ignore_ascii_case(&query)
+                                }) {
+                                    let active_win = cx.windows().into_iter().next();
+                                    execute_action_async(
+                                        store_c.clone(),
+                                        active_win,
+                                        rule.name,
+                                        "CLI / IPC".to_string(),
+                                        rule.action,
+                                        rule.device_target,
+                                        cx,
+                                    );
+                                } else {
+                                    eprintln!("[ipc] Rule not found: {query}");
+                                }
+                            }
+                            TrayCmd::LoadProfile(name) => {
+                                let active_win = cx.windows().into_iter().next();
+                                execute_action_async(
+                                    store_c.clone(),
+                                    active_win,
+                                    format!("Profile: {name}"),
+                                    "CLI / IPC".to_string(),
+                                    RgbAction::LoadProfile { name },
+                                    DeviceTarget::All,
+                                    cx,
+                                );
+                            }
+                            TrayCmd::SetColor { hex, percent } => {
+                                if let Some(norm) = normalize_hex(&hex) {
+                                    let active_win = cx.windows().into_iter().next();
+                                    execute_action_async(
+                                        store_c.clone(),
+                                        active_win,
+                                        format!("Color #{norm}"),
+                                        "CLI / IPC".to_string(),
+                                        RgbAction::SetColor {
+                                            hex: norm,
+                                            percent: percent.clamp(1, 100),
+                                            transition_ms: 0,
+                                        },
+                                        DeviceTarget::All,
+                                        cx,
+                                    );
+                                }
                             }
                             TrayCmd::Quit => {
                                 openrgb::shutdown();

@@ -30,6 +30,7 @@ use crate::app_state;
 use crate::autostart;
 use crate::model::{
     DeviceTarget, RgbAction, RgbDevice, Rule, Trigger, WallpaperColorMode, ZoneTarget,
+    default_flow_fps, default_flow_speed_ms,
 };
 use crate::openrgb;
 use crate::ui::rule_editor::RuleEditorView;
@@ -426,7 +427,11 @@ impl AppView {
                     Some(win_handle),
                     label,
                     "Custom Color".to_string(),
-                    RgbAction::SetColor { hex, percent: 100 },
+                    RgbAction::SetColor {
+                        hex,
+                        percent: 100,
+                        transition_ms: 0,
+                    },
                     target,
                     cx,
                 );
@@ -619,7 +624,12 @@ impl AppView {
                                         Some(window.window_handle()),
                                         "Wallpaper Sync".to_string(),
                                         "Manual Sync".to_string(),
-                                        RgbAction::MatchWallpaper { mode, percent: 100 },
+                                        RgbAction::MatchWallpaper {
+                                            mode,
+                                            percent: 100,
+                                            flow_speed_ms: default_flow_speed_ms(),
+                                            flow_fps: default_flow_fps(),
+                                        },
                                         DeviceTarget::All,
                                         cx,
                                     );
@@ -806,14 +816,80 @@ impl AppView {
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("Evaluated top to bottom — the first matching enabled rule runs."),
+                                    .child("Evaluated top to bottom — matching enabled rules run in order unless stopped."),
                             ),
                     )
-                    .when(total_count > 0, |this| {
-                        this.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("import-rules-btn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label("Import")
+                                    .tooltip("Import rules JSON from clipboard (merges)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let Some(item) = cx.read_from_clipboard() else {
+                                            push_toast(window, "Clipboard is empty", true, cx);
+                                            return;
+                                        };
+                                        let Some(text) = item.text() else {
+                                            push_toast(
+                                                window,
+                                                "Clipboard does not contain text",
+                                                true,
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        let handle = this.store.read(cx).rules.clone();
+                                        match app_state::import_rules_json(&handle, &text, false) {
+                                            Ok(n) => {
+                                                this.store.update(cx, |_, cx| cx.notify());
+                                                push_toast(
+                                                    window,
+                                                    format!("Imported {n} rule(s) from clipboard"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => push_toast(window, e, true, cx),
+                                        }
+                                    })),
+                            )
+                            .when(total_count > 0, |this| {
+                                this.child(
+                                    Button::new("export-rules-btn")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Upload)
+                                        .label("Export")
+                                        .tooltip("Copy rules JSON to clipboard")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let handle = this.store.read(cx).rules.clone();
+                                            let count = app_state::get_rules(&handle).len();
+                                            match app_state::export_rules_json(&handle) {
+                                                Ok(json) => {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(json),
+                                                    );
+                                                    push_toast(
+                                                        window,
+                                                        format!(
+                                                            "Copied {count} rule(s) JSON to clipboard"
+                                                        ),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => push_toast(window, e, true, cx),
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(total_count > 0, |this| {
+                                this.child(
                                     Button::new("enable-all-btn")
                                         .outline()
                                         .small()
@@ -846,9 +922,9 @@ impl AppView {
                                                 Err(e) => push_toast(window, e, true, cx),
                                             }
                                         })),
-                                ),
-                        )
-                    }),
+                                )
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -992,7 +1068,10 @@ impl AppView {
                     .as_ref()
                     .map(|p| hex_to_hsla(p.color_for_mode(*mode)))
                     .unwrap_or(theme.primary),
-                RgbAction::LoadProfile { .. } | RgbAction::RestorePrevious => theme.primary,
+                RgbAction::LoadProfile { .. }
+                | RgbAction::RestorePrevious
+                | RgbAction::SetMode { .. } => theme.primary,
+                RgbAction::Flash { hex, .. } => hex_to_hsla(hex),
                 RgbAction::TurnOff => theme.muted_foreground,
             }
         };
@@ -1002,6 +1081,7 @@ impl AppView {
         let id_toggle = rule_id.clone();
         let id_run = rule_id.clone();
         let id_edit = rule_id.clone();
+        let id_dup = rule_id.clone();
         let id_del = rule_id.clone();
         let name_del = rule_name.clone();
 
@@ -1125,7 +1205,7 @@ impl AppView {
                                     .child("→"),
                             )
                             .child(match &rule.action {
-                                RgbAction::SetColor { hex, percent } => {
+                                RgbAction::SetColor { hex, percent, .. } => {
                                     let dot = hex_scaled_to_hsla(hex, *percent);
                                     Tag::secondary().small().child(
                                         h_flex()
@@ -1226,6 +1306,20 @@ impl AppView {
                                             .child(action_summary),
                                     )
                                 }
+                                RgbAction::SetMode { .. } => Tag::primary().outline().small().child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Sparkles).xsmall())
+                                        .child(action_summary),
+                                ),
+                                RgbAction::Flash { .. } => Tag::primary().outline().small().child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Zap).xsmall())
+                                        .child(action_summary),
+                                ),
                                 RgbAction::TurnOff => Tag::secondary().small().child(
                                     h_flex()
                                         .gap_1()
@@ -1294,6 +1388,29 @@ impl AppView {
                                         window,
                                         cx,
                                     );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(("dup-rule", orig_idx))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip("Duplicate rule")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let handle = this.store.read(cx).rules.clone();
+                                match app_state::duplicate_rule(&handle, &id_dup) {
+                                    Ok(Some(copy)) => {
+                                        this.store.update(cx, |_, cx| cx.notify());
+                                        push_toast(
+                                            window,
+                                            format!("Duplicated as \"{}\"", copy.name),
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => push_toast(window, e, true, cx),
                                 }
                             })),
                     )
@@ -1590,6 +1707,8 @@ impl AppView {
                                                                         RgbAction::MatchWallpaper {
                                                                             mode: quick_wp_mode,
                                                                             percent: 100,
+                                                                            flow_speed_ms: default_flow_speed_ms(),
+                                                                            flow_fps: default_flow_fps(),
                                                                         },
                                                                         DeviceTarget::All,
                                                                         cx,
@@ -1616,6 +1735,8 @@ impl AppView {
                                                                         action: RgbAction::MatchWallpaper {
                                                                             mode: quick_wp_mode,
                                                                             percent: 100,
+                                                                            flow_speed_ms: default_flow_speed_ms(),
+                                                                            flow_fps: default_flow_fps(),
                                                                         },
                                                                         device_target:
                                                                             DeviceTarget::All,
@@ -1686,6 +1807,7 @@ impl AppView {
                                                                         RgbAction::SetColor {
                                                                             hex: hex_click.clone(),
                                                                             percent: 100,
+                                                                            transition_ms: 0,
                                                                         },
                                                                         DeviceTarget::All,
                                                                         cx,
@@ -1896,6 +2018,7 @@ impl AppView {
                                                                                 hex: hex
                                                                                     .to_string(),
                                                                                 percent: 100,
+                                                                                transition_ms: 0,
                                                                             },
                                                                             DeviceTarget::Specific {
                                                                                 ids: vec![dev_id],
@@ -2210,6 +2333,7 @@ impl AppView {
                                                                                                 RgbAction::SetColor {
                                                                                                     hex: hex.to_string(),
                                                                                                     percent: 100,
+                                                                                                    transition_ms: 0,
                                                                                                 },
                                                                                                 DeviceTarget::Specific {
                                                                                                     ids: vec![],

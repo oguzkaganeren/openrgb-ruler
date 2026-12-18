@@ -24,8 +24,8 @@ use gpui_kit::{
 use crate::app_state;
 use crate::model::{
     DeviceTarget, ProcessMatchMode, RgbAction, Rule, RuleCondition, Trigger, WallpaperColorMode,
-    ZoneColorAssignment, ZoneTarget, format_rgb_hex, normalize_hex, parse_hex_rgb,
-    parse_time_hhmm, scale_rgb_brightness, zone_display_label,
+    ZoneColorAssignment, ZoneTarget, default_flow_fps, default_flow_speed_ms, format_rgb_hex,
+    normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness, zone_display_label,
 };
 use crate::openrgb;
 use crate::ui::state::{
@@ -45,6 +45,31 @@ const TRIGGER_TYPES: &[(usize, &str)] = &[
     (6, "Suspend"),
     (7, "Resume"),
     (9, "Wallpaper Changed"),
+    (10, "AC Power"),
+    (11, "On Battery"),
+    (12, "Battery Low"),
+    (13, "Theme: Dark"),
+    (14, "Theme: Light"),
+];
+
+const ACTION_TYPES: &[(usize, &str)] = &[
+    (0, "Off"),
+    (1, "Color"),
+    (2, "Zones"),
+    (3, "Wallpaper"),
+    (4, "Profile"),
+    (6, "Mode"),
+    (7, "Flash"),
+    (5, "Restore"),
+];
+
+const MODE_PRESETS: &[&str] = &[
+    "Breathing",
+    "Spectrum Cycle",
+    "Rainbow",
+    "Static",
+    "Flashing",
+    "Chase",
 ];
 
 const LED_PRESETS: &[(&str, &str)] = &[
@@ -83,6 +108,7 @@ pub struct RuleEditorView {
     name_input: Entity<InputState>,
     process_input: Entity<InputState>,
     idle_input: Entity<InputState>,
+    battery_input: Entity<InputState>,
     time_input: Entity<InputState>,
     color_picker: Entity<ColorPickerState>,
     brightness_slider: Entity<SliderState>,
@@ -96,7 +122,15 @@ pub struct RuleEditorView {
     action_tab: usize,
     color_hex: String,
     brightness: u8,
+    transition_input: Entity<InputState>,
     wallpaper_mode: WallpaperColorMode,
+    flow_speed_input: Entity<InputState>,
+    flow_fps_input: Entity<InputState>,
+    mode_name_input: Entity<InputState>,
+    mode_use_color: bool,
+    mode_speed_input: Entity<InputState>,
+    flash_count_input: Entity<InputState>,
+    flash_duration_input: Entity<InputState>,
     selected_profile: String,
     zone_rows: Vec<EditorZoneRow>,
     next_zone_row_id: usize,
@@ -284,7 +318,7 @@ impl RuleEditorView {
                 default_profile,
                 Vec::new(),
             ),
-            Some(RgbAction::SetColor { hex, percent }) => (
+            Some(RgbAction::SetColor { hex, percent, .. }) => (
                 1,
                 normalize_hex(hex).unwrap_or_else(|| "6366F1".to_string()),
                 (*percent).clamp(1, 100),
@@ -300,7 +334,7 @@ impl RuleEditorView {
                 default_profile,
                 assignments.clone(),
             ),
-            Some(RgbAction::MatchWallpaper { mode, percent }) => (
+            Some(RgbAction::MatchWallpaper { mode, percent, .. }) => (
                 3,
                 "6366F1".to_string(),
                 (*percent).clamp(1, 100),
@@ -320,6 +354,24 @@ impl RuleEditorView {
                 5,
                 "6366F1".to_string(),
                 100u8,
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::SetMode { hex, percent, .. }) => (
+                6,
+                hex.as_deref()
+                    .and_then(normalize_hex)
+                    .unwrap_or_else(|| "6366F1".to_string()),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::Flash { hex, percent, .. }) => (
+                7,
+                normalize_hex(hex).unwrap_or_else(|| "EF4444".to_string()),
+                (*percent).clamp(1, 100),
                 WallpaperColorMode::Vibrant,
                 default_profile,
                 Vec::new(),
@@ -344,6 +396,39 @@ impl RuleEditorView {
         let initial_run_on_startup = existing.as_ref().is_some_and(|r| r.run_on_startup);
         let initial_delay = existing.as_ref().map(|r| r.delay_secs).unwrap_or(0);
         let initial_cooldown = existing.as_ref().map(|r| r.cooldown_secs).unwrap_or(0);
+        let initial_transition = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::SetColor { transition_ms, .. }) => *transition_ms,
+            _ => 0,
+        };
+        let (initial_flow_speed, initial_flow_fps) = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::MatchWallpaper {
+                flow_speed_ms,
+                flow_fps,
+                ..
+            }) => (*flow_speed_ms, *flow_fps),
+            _ => (default_flow_speed_ms(), default_flow_fps()),
+        };
+        let (initial_mode_name, initial_mode_use_color, initial_mode_speed) =
+            match existing.as_ref().map(|r| &r.action) {
+                Some(RgbAction::SetMode {
+                    mode_name,
+                    hex,
+                    speed,
+                    ..
+                }) => (
+                    mode_name.clone(),
+                    hex.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    speed.map(|s| s.to_string()).unwrap_or_default(),
+                ),
+                _ => ("Breathing".to_string(), false, "50".to_string()),
+            };
+        let (initial_flash_count, initial_flash_duration) =
+            match existing.as_ref().map(|r| &r.action) {
+                Some(RgbAction::Flash {
+                    count, duration_ms, ..
+                }) => (*count, *duration_ms),
+                _ => (3u8, 600u32),
+            };
 
         let name_input = cx.new(|cx| {
             let s = InputState::new(window, cx)
@@ -382,6 +467,49 @@ impl RuleEditorView {
             InputState::new(window, cx)
                 .placeholder("60")
                 .default_value("60")
+        });
+        let battery_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("20")
+                .default_value("20")
+        });
+        let transition_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0")
+                .default_value(initial_transition.to_string())
+        });
+        let flow_speed_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("3500")
+                .default_value(initial_flow_speed.to_string())
+        });
+        let flow_fps_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("20")
+                .default_value(initial_flow_fps.to_string())
+        });
+        let mode_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Breathing, Rainbow...")
+                .default_value(initial_mode_name)
+        });
+        let mode_speed_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("auto");
+            if initial_mode_speed.is_empty() {
+                s
+            } else {
+                s.default_value(initial_mode_speed)
+            }
+        });
+        let flash_count_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("3")
+                .default_value(initial_flash_count.to_string())
+        });
+        let flash_duration_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("600")
+                .default_value(initial_flash_duration.to_string())
         });
         let time_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -437,6 +565,7 @@ impl RuleEditorView {
             name_input,
             process_input,
             idle_input,
+            battery_input,
             time_input,
             color_picker,
             brightness_slider,
@@ -448,7 +577,15 @@ impl RuleEditorView {
             action_tab,
             color_hex,
             brightness,
+            transition_input,
             wallpaper_mode,
+            flow_speed_input,
+            flow_fps_input,
+            mode_name_input,
+            mode_use_color: initial_mode_use_color,
+            mode_speed_input,
+            flash_count_input,
+            flash_duration_input,
             selected_profile,
             zone_rows: Vec::new(),
             next_zone_row_id: 0,
@@ -637,6 +774,26 @@ impl RuleEditorView {
                 }
             }
             9 => Trigger::WallpaperChanged,
+            10 => Trigger::PowerAc,
+            11 => Trigger::PowerBattery,
+            12 => {
+                let raw = self.battery_input.read(cx).value().to_string();
+                let Ok(threshold) = raw.trim().parse::<u8>() else {
+                    self.error_message =
+                        Some("Battery threshold must be between 1 and 99%.".into());
+                    cx.notify();
+                    return;
+                };
+                if !(1..=99).contains(&threshold) {
+                    self.error_message =
+                        Some("Battery threshold must be between 1 and 99%.".into());
+                    cx.notify();
+                    return;
+                }
+                Trigger::BatteryLow { threshold }
+            }
+            13 => Trigger::ThemeDark,
+            14 => Trigger::ThemeLight,
             _ => return,
         };
 
@@ -687,9 +844,20 @@ impl RuleEditorView {
             1 => {
                 let hex = normalize_hex(&self.color_hex)
                     .ok_or_else(|| "Pick a valid RGB color before continuing.".to_string())?;
+                let raw_ms = self.transition_input.read(cx).value().trim().to_string();
+                let transition_ms = if raw_ms.is_empty() {
+                    0
+                } else {
+                    raw_ms
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v <= 10_000)
+                        .ok_or_else(|| "Fade duration must be between 0 and 10000 ms.".to_string())?
+                };
                 Ok(RgbAction::SetColor {
                     hex,
                     percent: self.brightness.clamp(1, 100),
+                    transition_ms,
                 })
             }
             2 => {
@@ -727,10 +895,36 @@ impl RuleEditorView {
                 }
                 Ok(RgbAction::SetZoneColors { assignments })
             }
-            3 => Ok(RgbAction::MatchWallpaper {
-                mode: self.wallpaper_mode,
-                percent: self.brightness.clamp(1, 100),
-            }),
+            3 => {
+                let raw_spd = self.flow_speed_input.read(cx).value().trim().to_string();
+                let flow_speed_ms = if raw_spd.is_empty() {
+                    default_flow_speed_ms()
+                } else {
+                    raw_spd
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| (500..=30_000).contains(&v))
+                        .ok_or_else(|| {
+                            "Flow speed must be between 500 and 30000 ms per color.".to_string()
+                        })?
+                };
+                let raw_fps = self.flow_fps_input.read(cx).value().trim().to_string();
+                let flow_fps = if raw_fps.is_empty() {
+                    default_flow_fps()
+                } else {
+                    raw_fps
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&v| (1..=60).contains(&v))
+                        .ok_or_else(|| "Flow FPS must be between 1 and 60.".to_string())?
+                };
+                Ok(RgbAction::MatchWallpaper {
+                    mode: self.wallpaper_mode,
+                    percent: self.brightness.clamp(1, 100),
+                    flow_speed_ms,
+                    flow_fps,
+                })
+            }
             4 => {
                 let name = self.selected_profile.trim().to_string();
                 if name.is_empty() {
@@ -741,6 +935,66 @@ impl RuleEditorView {
                 Ok(RgbAction::LoadProfile { name })
             }
             5 => Ok(RgbAction::RestorePrevious),
+            6 => {
+                let mode_name = self.mode_name_input.read(cx).value().trim().to_string();
+                if mode_name.is_empty() {
+                    return Err("Enter a hardware mode name (e.g. Breathing, Rainbow).".into());
+                }
+                let hex = if self.mode_use_color {
+                    Some(
+                        normalize_hex(&self.color_hex)
+                            .ok_or_else(|| "Pick a valid RGB color for the mode.".to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let raw_spd = self.mode_speed_input.read(cx).value().trim().to_string();
+                let speed = if raw_spd.is_empty() {
+                    None
+                } else {
+                    Some(
+                        raw_spd
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&v| v <= 100)
+                            .ok_or_else(|| "Mode speed must be between 0 and 100%.".to_string())?,
+                    )
+                };
+                Ok(RgbAction::SetMode {
+                    mode_name,
+                    hex,
+                    percent: self.brightness.clamp(1, 100),
+                    speed,
+                })
+            }
+            7 => {
+                let hex = normalize_hex(&self.color_hex)
+                    .ok_or_else(|| "Pick a valid RGB color for the flash.".to_string())?;
+                let count = self
+                    .flash_count_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| (1..=10).contains(&v))
+                    .ok_or_else(|| "Flash count must be between 1 and 10.".to_string())?;
+                let duration_ms = self
+                    .flash_duration_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (150..=3000).contains(&v))
+                    .ok_or_else(|| "Flash duration must be between 150 and 3000 ms.".to_string())?;
+                Ok(RgbAction::Flash {
+                    hex,
+                    percent: self.brightness.clamp(1, 100),
+                    count,
+                    duration_ms,
+                })
+            }
             _ => Err("Unknown action type selected.".into()),
         }
     }
@@ -1226,6 +1480,20 @@ impl RuleEditorView {
                     )
                 },
             )
+            .when(self.selected_trigger_type == 12, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Fire when battery drops to or below (%):"),
+                        )
+                        .child(div().w(px(76.)).child(Input::new(&self.battery_input).small())),
+                )
+            })
             .when(self.selected_trigger_type == 4, |this| {
                 this.child(
                     v_flex()
@@ -1393,23 +1661,24 @@ impl RuleEditorView {
                     .text_color(theme.muted_foreground)
                     .child("RGB ACTION"),
             )
-            .child(
-                TabBar::new("editor-action-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(self.action_tab)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.action_tab = *ix;
-                        this.error_message = None;
-                        cx.notify();
-                    }))
-                    .child(Tab::new().label("Turn Off"))
-                    .child(Tab::new().label("Set Color"))
-                    .child(Tab::new().label("Zone Colors"))
-                    .child(Tab::new().label("Wallpaper"))
-                    .child(Tab::new().label("Profile"))
-                    .child(Tab::new().label("Restore")),
-            )
+            .child(h_flex().flex_wrap().gap_1().children(
+                ACTION_TYPES.iter().map(|&(idx, label)| {
+                    let selected = self.action_tab == idx;
+                    let btn = Button::new(("ed-action-pill", idx))
+                        .xsmall()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.action_tab = idx;
+                            this.error_message = None;
+                            cx.notify();
+                        }));
+                    if selected {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    }
+                }),
+            ))
             .when(self.action_tab == 0, |this| {
                 this.child(
                     h_flex()
@@ -1550,6 +1819,18 @@ impl RuleEditorView {
                                         ),
                                 )
                                 .child(Slider::new(&self.brightness_slider)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Smooth fade (ms, 0 = instant):"),
+                                )
+                                .child(div().w(px(88.)).child(Input::new(&self.transition_input).small())),
                         ),
                 )
             })
@@ -2091,7 +2372,47 @@ impl RuleEditorView {
                                         ),
                                 )
                                 .child(Slider::new(&self.brightness_slider)),
-                        ),
+                        )
+                        .when(active_mode == WallpaperColorMode::Flow, |this| {
+                            this.child(
+                                h_flex()
+                                    .gap_4()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("ms / color:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(84.))
+                                                    .child(Input::new(&self.flow_speed_input).small()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("FPS (1–60):"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(68.))
+                                                    .child(Input::new(&self.flow_fps_input).small()),
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
             })
             .when(self.action_tab == 4, |this| {
@@ -2203,6 +2524,134 @@ impl RuleEditorView {
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child("Restores the controller modes and LED colors captured right before the previous action ran (requires OpenRGB SDK server)."),
+                        ),
+                )
+            })
+            .when(self.action_tab == 6, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&self.mode_name_input).small()))
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Speed %:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(72.))
+                                                .child(Input::new(&self.mode_speed_input).small()),
+                                        ),
+                                ),
+                        )
+                        .child(h_flex().flex_wrap().gap_1().children(
+                            MODE_PRESETS.iter().enumerate().map(|(i, &preset)| {
+                                Button::new(("mode-preset", i))
+                                    .outline()
+                                    .xsmall()
+                                    .label(preset)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.mode_name_input.update(cx, |input, cx| {
+                                            input.set_value(preset.to_string(), window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    Checkbox::new("mode-use-color")
+                                        .checked(self.mode_use_color)
+                                        .label("Include custom color")
+                                        .on_change(cx.listener(|this, next: &bool, _, cx| {
+                                            this.mode_use_color = *next;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(self.mode_use_color, |this| {
+                                    this.child(
+                                        ColorPicker::new(&self.color_picker)
+                                            .small()
+                                            .label(format!("#{}", self.color_hex)),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when(self.action_tab == 7, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    ColorPicker::new(&self.color_picker)
+                                        .small()
+                                        .label(format!("#{}", self.color_hex)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Pulses:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(64.))
+                                                .child(Input::new(&self.flash_count_input).small()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Duration (ms):"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(80.))
+                                                .child(Input::new(&self.flash_duration_input).small()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Flashes the chosen color briefly and automatically restores the previous RGB state."),
                         ),
                 )
             })
@@ -2385,37 +2834,13 @@ impl RuleEditorView {
                         })),
                 )
             })
-            .when(self.action_tab == 5, |this| {
-                this.child(
-                    h_flex()
-                        .gap_2p5()
-                        .items_center()
-                        .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            Icon::new(IconName::RefreshCw)
-                                .small()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("Restores the controller modes and LED colors captured right before the previous action ran (requires OpenRGB SDK server)."),
-                        ),
-                )
-            })
     }
 }
 
 impl Render for RuleEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let show_target_section =
-            self.action_tab == 0 || self.action_tab == 1 || self.action_tab == 3;
+        let show_target_section = matches!(self.action_tab, 0 | 1 | 3 | 6 | 7);
         v_flex()
             .id("rule-editor-scroll")
             .size_full()

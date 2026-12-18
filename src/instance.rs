@@ -54,12 +54,19 @@ impl InstanceGuard {
                     if reader.read_line(&mut line).is_err() {
                         continue;
                     }
-                    match line.trim() {
+                    let trimmed = line.trim();
+                    match trimmed {
                         "SHOW" => {
                             let _ = tray_tx.send(TrayCmd::Show);
                         }
                         "HIDE" => {
                             let _ = tray_tx.send(TrayCmd::Hide);
+                        }
+                        "TURN_OFF" => {
+                            let _ = tray_tx.send(TrayCmd::TurnOffAll);
+                        }
+                        "SYNC_WALLPAPER" => {
+                            let _ = tray_tx.send(TrayCmd::SyncWallpaper);
                         }
                         "QUIT" => {
                             let _ = tray_tx.send(TrayCmd::Quit);
@@ -67,7 +74,32 @@ impl InstanceGuard {
                         }
                         "PING" | "" => {}
                         other => {
-                            eprintln!("[ipc] Ignoring unknown command: {other}");
+                            if let Some(target) = other.strip_prefix("RUN_RULE ") {
+                                let name = target.trim();
+                                if !name.is_empty() {
+                                    let _ = tray_tx.send(TrayCmd::RunRule(name.to_string()));
+                                }
+                            } else if let Some(prof) = other.strip_prefix("PROFILE ") {
+                                let name = prof.trim();
+                                if !name.is_empty() {
+                                    let _ = tray_tx.send(TrayCmd::LoadProfile(name.to_string()));
+                                }
+                            } else if let Some(rest) = other.strip_prefix("COLOR ") {
+                                let mut parts = rest.split_whitespace();
+                                if let Some(hex) = parts.next() {
+                                    let percent = parts
+                                        .next()
+                                        .and_then(|p| p.parse::<u8>().ok())
+                                        .unwrap_or(100)
+                                        .clamp(1, 100);
+                                    let _ = tray_tx.send(TrayCmd::SetColor {
+                                        hex: hex.to_string(),
+                                        percent,
+                                    });
+                                }
+                            } else {
+                                eprintln!("[ipc] Ignoring unknown command: {other}");
+                            }
                         }
                     }
                 }
@@ -108,6 +140,24 @@ fn runtime_file_names(is_private_dir: bool) -> (String, String) {
             format!("openrgb-ruler-{suffix}.lock"),
             format!("openrgb-ruler-{suffix}.sock"),
         )
+    }
+}
+
+/// Send a single-line IPC command to an already-running OpenRGB Ruler instance.
+/// Returns `Ok(())` if delivered, or `Err` if no instance is reachable.
+pub fn send_command(cmd: &str) -> Result<(), String> {
+    let (dir, is_private) = default_runtime_dir();
+    let (_lock_name, sock_name) = runtime_file_names(is_private);
+    let sock_path = dir.join(sock_name);
+    let payload = if cmd.ends_with('\n') {
+        cmd.to_string()
+    } else {
+        format!("{cmd}\n")
+    };
+    if notify_existing(&sock_path, &payload) {
+        Ok(())
+    } else {
+        Err("No running OpenRGB Ruler instance found".into())
     }
 }
 

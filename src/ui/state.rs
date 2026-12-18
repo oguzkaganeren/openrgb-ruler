@@ -117,7 +117,7 @@ impl AppStore {
                 let black = Some("000000".to_string());
                 changed |= self.set_cached_target_hex(target, &black);
             }
-            RgbAction::SetColor { hex, percent } => {
+            RgbAction::SetColor { hex, percent, .. } => {
                 let effective = parse_hex_rgb(hex).map(|(r, g, b)| {
                     let (sr, sg, sb) = if *percent >= 100 {
                         (r, g, b)
@@ -156,8 +156,11 @@ impl AppStore {
                     }
                 }
             }
-            RgbAction::LoadProfile { .. } | RgbAction::RestorePrevious => {}
-            RgbAction::MatchWallpaper { mode, percent } => {
+            RgbAction::LoadProfile { .. }
+            | RgbAction::RestorePrevious
+            | RgbAction::SetMode { .. }
+            | RgbAction::Flash { .. } => {}
+            RgbAction::MatchWallpaper { mode, percent, .. } => {
                 let Some(palette) = self.wallpaper_palette.clone() else {
                     return;
                 };

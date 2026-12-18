@@ -10,10 +10,13 @@ mod wallpaper;
 mod watcher;
 
 use std::env;
+use std::fs;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use app_state::new_shared_rules;
 use instance::InstanceAcquire;
+use model::{DeviceTarget, RgbAction, WallpaperColorMode, default_flow_fps, default_flow_speed_ms, normalize_hex};
 use tokio::sync::mpsc;
 use tray::{AppTray, TrayCmd};
 
@@ -55,7 +58,179 @@ fn spawn_signal_handler(tray_tx: mpsc::UnboundedSender<TrayCmd>) {
     });
 }
 
-fn main() {
+fn print_usage() {
+    println!(
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn try_handle_cli() -> Option<ExitCode> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("openrgb-ruler {}", env!("CARGO_PKG_VERSION"));
+        return Some(ExitCode::SUCCESS);
+    }
+
+    let flag_val = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+
+    if let Some(path) = flag_val("--export") {
+        let (rules, _) = new_shared_rules();
+        return Some(match app_state::export_rules_json(&rules).and_then(|json| {
+            fs::write(&path, json).map_err(|e| format!("Failed to write {path}: {e}"))
+        }) {
+            Ok(()) => {
+                println!("Exported rules to {path}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if let Some(path) = flag_val("--import") {
+        let (rules, _) = new_shared_rules();
+        return Some(match fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {path}: {e}"))
+            .and_then(|json| app_state::import_rules_json(&rules, &json, false))
+        {
+            Ok(count) => {
+                println!("Imported {count} rule(s) from {path}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if let Some(rule_query) = flag_val("--run-rule") {
+        if instance::send_command(&format!("RUN_RULE {rule_query}")).is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let (rules, _) = new_shared_rules();
+        let all = app_state::get_rules(&rules);
+        let found = all
+            .into_iter()
+            .find(|r| r.id == rule_query || r.name.eq_ignore_ascii_case(&rule_query));
+        let Some(rule) = found else {
+            eprintln!("Error: rule \"{rule_query}\" not found");
+            return Some(ExitCode::FAILURE);
+        };
+        let res = openrgb::execute_action(&rule.action, &rule.device_target);
+        openrgb::shutdown();
+        return Some(match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if let Some(profile) = flag_val("--profile") {
+        if instance::send_command(&format!("PROFILE {profile}")).is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let res = openrgb::execute_action(&RgbAction::LoadProfile { name: profile }, &DeviceTarget::All);
+        openrgb::shutdown();
+        return Some(match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if let Some(hex_raw) = flag_val("--color") {
+        let Some(hex) = normalize_hex(&hex_raw) else {
+            eprintln!("Error: invalid hex color \"{hex_raw}\"");
+            return Some(ExitCode::FAILURE);
+        };
+        let percent = flag_val("--brightness")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(100)
+            .clamp(1, 100);
+        if instance::send_command(&format!("COLOR {hex} {percent}")).is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let res = openrgb::execute_action(
+            &RgbAction::SetColor {
+                hex,
+                percent,
+                transition_ms: 0,
+            },
+            &DeviceTarget::All,
+        );
+        openrgb::shutdown();
+        return Some(match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if args.iter().any(|a| a == "--off") {
+        if instance::send_command("TURN_OFF").is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let res = openrgb::execute_action(&RgbAction::TurnOff, &DeviceTarget::All);
+        openrgb::shutdown();
+        return Some(match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if args.iter().any(|a| a == "--sync-wallpaper") {
+        if instance::send_command("SYNC_WALLPAPER").is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let res = openrgb::execute_action(
+            &RgbAction::MatchWallpaper {
+                mode: WallpaperColorMode::Vibrant,
+                percent: 100,
+                flow_speed_ms: default_flow_speed_ms(),
+                flow_fps: default_flow_fps(),
+            },
+            &DeviceTarget::All,
+        );
+        openrgb::shutdown();
+        return Some(match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    None
+}
+
+fn main() -> ExitCode {
+    if let Some(code) = try_handle_cli() {
+        return code;
+    }
+
     let start_in_tray = env::args().any(|a| a == "--tray");
 
     let mut _instance_guard = match instance::acquire_or_notify(start_in_tray) {
@@ -68,7 +243,7 @@ fn main() {
             } else {
                 eprintln!("OpenRGB Ruler is already running (could not reach IPC socket).");
             }
-            return;
+            return ExitCode::SUCCESS;
         }
         Err(err) => {
             eprintln!("[instance] Warning: {err}");
@@ -104,4 +279,5 @@ fn main() {
 
     ui::run_app(start_in_tray, rules, startup_warning, tray_rx, watcher_rx);
     openrgb::shutdown();
+    ExitCode::SUCCESS
 }
