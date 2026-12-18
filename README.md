@@ -32,7 +32,8 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
   - Hardware temperature above threshold (`/sys/class/hwmon`, with 3°C hysteresis)
   - Media playback state (`MPRIS` Playing / Paused)
   - Camera active / inactive ("On Air" via `/dev/video*`)
-- **Rule Templates, Groups & Activity Filtering** — one-click preset templates, optional rule groups (`Gaming`, `Work`, etc.) switchable from UI or `--group`, optional D-Bus desktop notifications, and `All` / `OK` / `Errors` filtering in the Activity tab
+  - Active window class/title match (Hyprland / Sway)
+- **Rule Templates, Groups, Undo/Redo & Dry-Run Simulator** — one-click preset templates, optional rule groups (`Gaming`, `Work`, etc.) switchable from UI or `--group`, 30-step Undo/Redo, dry-run trigger simulator, optional D-Bus desktop notifications, and `All` / `OK` / `Errors` filtering in the Activity tab
 - **Multiple RGB actions**:
   - Turn off LEDs
   - Set solid color + brightness scaling

@@ -199,6 +199,41 @@ fn execute_action_inner(
         return start_breathe_effect(hex, *percent, *period_ms, target, force_mode_update);
     }
 
+    if let RgbAction::GradientWave {
+        hex_a,
+        hex_b,
+        percent,
+        period_ms,
+    } = action
+    {
+        return start_gradient_wave(hex_a, hex_b, *percent, *period_ms, target, force_mode_update);
+    }
+
+    if let RgbAction::BatteryGradient { percent } = action {
+        let cap = read_system_battery_percent()
+            .ok_or_else(|| "No battery capacity sensor found under /sys/class/power_supply/BAT*.".to_string())?;
+        let rgb = battery_percent_to_rgb(cap);
+        let scaled = if *percent >= 100 {
+            rgb
+        } else {
+            scale_rgb_brightness(rgb.0, rgb.1, rgb.2, *percent)
+        };
+        let action_color = RgbAction::SetColor {
+            hex: format_rgb_hex(scaled.0, scaled.1, scaled.2),
+            percent: 100,
+            transition_ms: 400,
+        };
+        return execute_action_inner(&action_color, target, force_mode_update);
+    }
+
+    if let RgbAction::AmbientSync {
+        percent,
+        interval_ms,
+    } = action
+    {
+        return start_ambient_sync(*percent, *interval_ms, target, force_mode_update);
+    }
+
     let mut guard = backend()
         .lock()
         .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
@@ -905,7 +940,10 @@ impl OpenRgbBackend {
                     &saved_sizes,
                 )
             }
-            RgbAction::Breathe { .. } => Ok(()),
+            RgbAction::Breathe { .. }
+            | RgbAction::GradientWave { .. }
+            | RgbAction::BatteryGradient { .. }
+            | RgbAction::AmbientSync { .. } => Ok(()),
             }
         });
         if result.is_ok()

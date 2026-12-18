@@ -191,7 +191,10 @@ impl AppStore {
             | RgbAction::RestorePrevious
             | RgbAction::SetMode { .. }
             | RgbAction::Flash { .. }
-            | RgbAction::Breathe { .. } => {}
+            | RgbAction::Breathe { .. }
+            | RgbAction::GradientWave { .. }
+            | RgbAction::BatteryGradient { .. }
+            | RgbAction::AmbientSync { .. } => {}
             RgbAction::MatchWallpaper { mode, percent, .. } => {
                 let Some(palette) = self.wallpaper_palette.clone() else {
                     return;

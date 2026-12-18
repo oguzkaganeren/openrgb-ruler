@@ -865,3 +865,20 @@ fn live_openrgb_managed_server_lifecycle_and_latency() {
 
     shutdown();
 }
+
+#[test]
+fn battery_gradient_maps_low_mid_and_full() {
+    assert_eq!(battery_percent_to_rgb(0), (239, 68, 68));
+    assert_eq!(battery_percent_to_rgb(50), (245, 158, 11));
+    assert_eq!(battery_percent_to_rgb(100), (34, 197, 94));
+}
+
+#[test]
+fn average_rgb_from_ppm_parses_p6_and_handles_invalid() {
+    // 2x1 P6 image: pure red + pure blue -> average (127, 0, 127)
+    let mut ppm = b"P6\n# comment\n2 1\n255\n".to_vec();
+    ppm.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+    assert_eq!(average_rgb_from_ppm(&ppm), Some((127, 0, 127)));
+    assert_eq!(average_rgb_from_ppm(b"P3\n1 1\n255\n0 0 0"), None);
+    assert_eq!(average_rgb_from_ppm(b"invalid"), None);
+}

@@ -44,6 +44,10 @@ fn default_breathe_period_ms() -> u32 {
     2400
 }
 
+fn default_ambient_interval_ms() -> u32 {
+    1200
+}
+
 fn default_battery_threshold() -> u8 {
     20
 }
@@ -632,6 +636,27 @@ pub enum RgbAction {
         #[serde(default = "default_breathe_period_ms")]
         period_ms: u32,
     },
+    /// Smooth two-color software gradient wave reusing the persistent SDK Color Flow worker.
+    GradientWave {
+        hex_a: String,
+        hex_b: String,
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        #[serde(default = "default_breathe_period_ms")]
+        period_ms: u32,
+    },
+    /// Set LED color mapped to current battery percentage (red → amber → green).
+    BatteryGradient {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+    },
+    /// Low-FPS ambient screen color sync via `grim` (Wayland) or `import` (X11).
+    AmbientSync {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        #[serde(default = "default_ambient_interval_ms")]
+        interval_ms: u32,
+    },
 }
 
 impl RgbAction {
@@ -720,6 +745,21 @@ impl RgbAction {
                 let h = normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase());
                 format!("Breathe #{h} · {percent}% ({period_ms}ms)")
             }
+            RgbAction::GradientWave {
+                hex_a,
+                hex_b,
+                percent,
+                period_ms,
+            } => {
+                let a = normalize_hex(hex_a).unwrap_or_else(|| hex_a.to_uppercase());
+                let b = normalize_hex(hex_b).unwrap_or_else(|| hex_b.to_uppercase());
+                format!("Wave #{a}→#{b} · {percent}% ({period_ms}ms)")
+            }
+            RgbAction::BatteryGradient { percent } => format!("Battery Gradient · {percent}%"),
+            RgbAction::AmbientSync {
+                percent,
+                interval_ms,
+            } => format!("Ambient Sync · {percent}% ({interval_ms}ms)"),
         }
     }
 
@@ -1025,6 +1065,26 @@ mod tests {
             period_ms: 2400,
         };
         assert_eq!(breathe.summary(), "Breathe #06B6D4 · 70% (2400ms)");
+
+        let wave = RgbAction::GradientWave {
+            hex_a: "06B6D4".into(),
+            hex_b: "EC4899".into(),
+            percent: 80,
+            period_ms: 3000,
+        };
+        assert_eq!(wave.summary(), "Wave #06B6D4→#EC4899 · 80% (3000ms)");
+        assert_eq!(
+            RgbAction::BatteryGradient { percent: 60 }.summary(),
+            "Battery Gradient · 60%"
+        );
+        assert_eq!(
+            RgbAction::AmbientSync {
+                percent: 90,
+                interval_ms: 1200,
+            }
+            .summary(),
+            "Ambient Sync · 90% (1200ms)"
+        );
 
         assert_eq!(Trigger::BatteryLow { threshold: 15 }.label(), "Battery Low (≤15%)");
         assert_eq!(

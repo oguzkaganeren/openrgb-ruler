@@ -996,6 +996,12 @@ impl AppView {
                 let c = hex_to_hsla(hex);
                 (c.opacity(0.22), IconName::Activity, c)
             }
+            RgbAction::GradientWave { hex_a, .. } => {
+                let c = hex_to_hsla(hex_a);
+                (c.opacity(0.22), IconName::Sparkles, c)
+            }
+            RgbAction::BatteryGradient { .. } => (p.accent_soft, IconName::Zap, p.accent),
+            RgbAction::AmbientSync { .. } => (p.accent_soft, IconName::Monitor, p.accent),
             RgbAction::TurnOff => (p.surface_subtle, IconName::Power, p.text_muted),
         };
 

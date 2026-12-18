@@ -602,6 +602,210 @@ pub(super) fn start_breathe_effect(
     start_keyframe_flow(keyframes, step_ms, 20, target, force_mode_update, fallback)
 }
 
+pub(super) fn start_gradient_wave(
+    hex_a: &str,
+    hex_b: &str,
+    percent: u8,
+    period_ms: u32,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    let (ra, ga, ba) = parse_hex_rgb(hex_a).ok_or_else(|| format!("Invalid hex color: {hex_a}"))?;
+    let (rb, gb, bb) = parse_hex_rgb(hex_b).ok_or_else(|| format!("Invalid hex color: {hex_b}"))?;
+    let a = if percent >= 100 {
+        (ra, ga, ba)
+    } else {
+        scale_rgb_brightness(ra, ga, ba, percent)
+    };
+    let b = if percent >= 100 {
+        (rb, gb, bb)
+    } else {
+        scale_rgb_brightness(rb, gb, bb, percent)
+    };
+    let mid = lerp_rgb(a, b, 0.5);
+    let keyframes = vec![a, mid, b, mid];
+    let step_ms = (period_ms.clamp(800, 30_000) / keyframes.len() as u32).max(200);
+    let fallback = RgbAction::SetColor {
+        hex: hex_a.to_string(),
+        percent,
+        transition_ms: 0,
+    };
+    start_keyframe_flow(keyframes, step_ms, 20, target, force_mode_update, fallback)
+}
+
+/// Map battery percentage (`0..=100`) to a red → amber → green RGB color.
+pub fn battery_percent_to_rgb(battery_pct: u8) -> (u8, u8, u8) {
+    let p = battery_pct.min(100) as f32 / 100.0;
+    let red = (239, 68, 68);
+    let amber = (245, 158, 11);
+    let green = (34, 197, 94);
+    if p <= 0.5 {
+        lerp_rgb(red, amber, p * 2.0)
+    } else {
+        lerp_rgb(amber, green, (p - 0.5) * 2.0)
+    }
+}
+
+pub(super) fn read_system_battery_percent() -> Option<u8> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(entry.path().join("capacity"))
+            && let Ok(val) = raw.trim().parse::<u8>()
+        {
+            return Some(val.min(100));
+        }
+    }
+    None
+}
+
+/// Parse binary P6 PPM bytes and return the average `(R, G, B)` color.
+pub(super) fn average_rgb_from_ppm(bytes: &[u8]) -> Option<(u8, u8, u8)> {
+    if !bytes.starts_with(b"P6") {
+        return None;
+    }
+    let mut idx = 2usize;
+    let mut tokens = Vec::with_capacity(3);
+    while tokens.len() < 3 && idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'#' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        let start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx > start {
+            let tok = std::str::from_utf8(&bytes[start..idx]).ok()?;
+            tokens.push(tok.parse::<usize>().ok()?);
+        }
+    }
+    if tokens.len() < 3 || idx >= bytes.len() {
+        return None;
+    }
+    // Single whitespace byte separates header from binary pixel data.
+    idx += 1;
+    let pixels = &bytes[idx..];
+    if pixels.len() < 3 {
+        return None;
+    }
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
+    // Sample sparsely for huge screenshots so CPU cost stays negligible.
+    let total_px = pixels.len() / 3;
+    let stride = (total_px / 256).max(1);
+    let mut px = 0usize;
+    while px < total_px {
+        let off = px * 3;
+        sum_r += pixels[off] as u64;
+        sum_g += pixels[off + 1] as u64;
+        sum_b += pixels[off + 2] as u64;
+        count += 1;
+        px += stride;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((
+        (sum_r / count) as u8,
+        (sum_g / count) as u8,
+        (sum_b / count) as u8,
+    ))
+}
+
+fn capture_screen_average_rgb() -> Result<(u8, u8, u8), String> {
+    if crate::util::has_binary("grim") {
+        let out = std::process::Command::new("grim")
+            .args(["-t", "ppm", "-"])
+            .output()
+            .map_err(|e| format!("Failed to run grim: {e}"))?;
+        if out.status.success()
+            && let Some(rgb) = average_rgb_from_ppm(&out.stdout)
+        {
+            return Ok(rgb);
+        }
+    }
+    if crate::util::has_binary("import") {
+        let out = std::process::Command::new("import")
+            .args(["-window", "root", "-resize", "16x16", "ppm:-"])
+            .output()
+            .map_err(|e| format!("Failed to run import: {e}"))?;
+        if out.status.success()
+            && let Some(rgb) = average_rgb_from_ppm(&out.stdout)
+        {
+            return Ok(rgb);
+        }
+    }
+    Err("Ambient Sync requires `grim` (Wayland) or ImageMagick `import` (X11) in PATH.".into())
+}
+
+pub(super) fn start_ambient_sync(
+    percent: u8,
+    interval_ms: u32,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    // Verify capture works before spawning the background loop.
+    let initial = capture_screen_average_rgb()?;
+    let my_gen = FLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let interval = Duration::from_millis(interval_ms.clamp(400, 10_000) as u64);
+    let target_owned = target.clone();
+
+    let apply_rgb = move |rgb: (u8, u8, u8), force: bool| -> Result<(), String> {
+        let scaled = if percent >= 100 {
+            rgb
+        } else {
+            scale_rgb_brightness(rgb.0, rgb.1, rgb.2, percent)
+        };
+        let hex = format_rgb_hex(scaled.0, scaled.1, scaled.2);
+        let action = RgbAction::SetColor {
+            hex,
+            percent: 100,
+            transition_ms: 0,
+        };
+        let mut guard = backend()
+            .lock()
+            .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
+        guard
+            .execute_action_sdk(&action, &target_owned, force)
+            .map_err(BackendError::into_message)
+    };
+
+    apply_rgb(initial, force_mode_update)?;
+    FLOW_ACTIVE.store(true, Ordering::SeqCst);
+
+    let _ = thread::Builder::new()
+        .name("openrgb-ambient".to_string())
+        .spawn(move || {
+            while FLOW_GENERATION.load(Ordering::SeqCst) == my_gen {
+                thread::sleep(interval);
+                if FLOW_GENERATION.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                if let Ok(rgb) = capture_screen_average_rgb()
+                    && FLOW_GENERATION.load(Ordering::SeqCst) == my_gen
+                {
+                    let _ = apply_rgb(rgb, false);
+                }
+            }
+            if FLOW_GENERATION.load(Ordering::SeqCst) == my_gen {
+                FLOW_ACTIVE.store(false, Ordering::SeqCst);
+            }
+        });
+
+    Ok(())
+}
+
 pub(super) fn start_wallpaper_flow(
     percent: u8,
     flow_speed_ms: u32,

@@ -81,6 +81,9 @@ const ACTION_TYPES: &[(usize, &str)] = &[
     (6, "Mode"),
     (7, "Flash"),
     (8, "Breathe"),
+    (9, "Wave"),
+    (10, "Battery"),
+    (11, "Ambient"),
     (5, "Restore"),
 ];
 
@@ -155,6 +158,8 @@ pub struct RuleEditorView {
     flash_count_input: Entity<InputState>,
     flash_duration_input: Entity<InputState>,
     breathe_period_input: Entity<InputState>,
+    wave_hex_b_input: Entity<InputState>,
+    ambient_interval_input: Entity<InputState>,
     selected_profile: String,
     zone_rows: Vec<EditorZoneRow>,
     next_zone_row_id: usize,
@@ -392,6 +397,32 @@ impl RuleEditorView {
                 default_profile,
                 Vec::new(),
             ),
+            Some(RgbAction::GradientWave {
+                hex_a, percent, ..
+            }) => (
+                9,
+                normalize_hex(hex_a).unwrap_or_else(|| "06B6D4".to_string()),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::BatteryGradient { percent }) => (
+                10,
+                "22C55E".to_string(),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::AmbientSync { percent, .. }) => (
+                11,
+                "06B6D4".to_string(),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
         };
 
         let (specific_devices, selected_device_ids, selected_zone_targets) =
@@ -455,8 +486,19 @@ impl RuleEditorView {
                 _ => (3u8, 600u32),
             };
         let initial_breathe_period = match existing.as_ref().map(|r| &r.action) {
-            Some(RgbAction::Breathe { period_ms, .. }) => *period_ms,
+            Some(RgbAction::Breathe { period_ms, .. })
+            | Some(RgbAction::GradientWave { period_ms, .. }) => *period_ms,
             _ => 2400u32,
+        };
+        let initial_wave_hex_b = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::GradientWave { hex_b, .. }) => {
+                normalize_hex(hex_b).unwrap_or_else(|| "EC4899".to_string())
+            }
+            _ => "EC4899".to_string(),
+        };
+        let initial_ambient_interval = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::AmbientSync { interval_ms, .. }) => *interval_ms,
+            _ => 1200u32,
         };
 
         let name_input = cx.new(|cx| {
@@ -555,6 +597,16 @@ impl RuleEditorView {
                 .placeholder("2400")
                 .default_value(initial_breathe_period.to_string())
         });
+        let wave_hex_b_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("EC4899")
+                .default_value(initial_wave_hex_b)
+        });
+        let ambient_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1200")
+                .default_value(initial_ambient_interval.to_string())
+        });
         let time_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("08:00")
@@ -632,6 +684,8 @@ impl RuleEditorView {
             flash_count_input,
             flash_duration_input,
             breathe_period_input,
+            wave_hex_b_input,
+            ambient_interval_input,
             selected_profile,
             zone_rows: Vec::new(),
             next_zone_row_id: 0,
@@ -1108,6 +1162,48 @@ impl RuleEditorView {
                     hex,
                     percent: self.brightness.clamp(1, 100),
                     period_ms,
+                })
+            }
+            9 => {
+                let hex_a = normalize_hex(&self.color_hex)
+                    .ok_or_else(|| "Select a valid start #RRGGBB color.".to_string())?;
+                let raw_b = self.wave_hex_b_input.read(cx).value().to_string();
+                let hex_b = normalize_hex(&raw_b)
+                    .ok_or_else(|| "Enter a valid second #RRGGBB color.".to_string())?;
+                let period_ms = self
+                    .breathe_period_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (800..=30_000).contains(&v))
+                    .ok_or_else(|| "Wave cycle must be between 800 and 30000 ms.".to_string())?;
+                Ok(RgbAction::GradientWave {
+                    hex_a,
+                    hex_b,
+                    percent: self.brightness.clamp(1, 100),
+                    period_ms,
+                })
+            }
+            10 => Ok(RgbAction::BatteryGradient {
+                percent: self.brightness.clamp(1, 100),
+            }),
+            11 => {
+                let interval_ms = self
+                    .ambient_interval_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (400..=10_000).contains(&v))
+                    .ok_or_else(|| {
+                        "Ambient interval must be between 400 and 10000 ms.".to_string()
+                    })?;
+                Ok(RgbAction::AmbientSync {
+                    percent: self.brightness.clamp(1, 100),
+                    interval_ms,
                 })
             }
             _ => Err("Unknown action type selected.".into()),

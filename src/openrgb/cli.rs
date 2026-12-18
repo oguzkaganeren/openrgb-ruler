@@ -286,7 +286,10 @@ pub(super) fn action_to_args(action: &RgbAction) -> Vec<String> {
         | RgbAction::MatchWallpaper { .. }
         | RgbAction::RestorePrevious
         | RgbAction::Flash { .. }
-        | RgbAction::Breathe { .. } => Vec::new(),
+        | RgbAction::Breathe { .. }
+        | RgbAction::GradientWave { .. }
+        | RgbAction::BatteryGradient { .. }
+        | RgbAction::AmbientSync { .. } => Vec::new(),
         RgbAction::SetMode {
             mode_name,
             hex,

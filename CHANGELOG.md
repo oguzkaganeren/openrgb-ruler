@@ -13,6 +13,9 @@ All notable changes to **OpenRGB Ruler** are documented in this file.
 - **Activity Log Filtering**: Segmented `All` / `OK` / `Errors` status filter tabs alongside live search in the Activity tab.
 - **Dry-Run Rule Simulator**: `Simulate` dropdown in the Rules tab evaluates any system trigger against current local time, lock state, cooldowns, and running processes (non-blocking via `background_executor()`) without touching LED hardware.
 - **Software Breathing Effect**: `RgbAction::Breathe { hex, percent, period_ms }` reuses the persistent SDK Color Flow worker to deliver smooth breathing pulses even on devices without hardware Breathing mode.
+- **Undo / Redo**: 30-step rule history stack in `src/app_state.rs` with `Undo` / `Redo` actions in the Rules tab menu.
+- **Active Window Trigger**: `Trigger::ActiveWindowMatch` supporting Hyprland (`hyprctl activewindow -j`) and Sway (`swaymsg -t get_tree`), polled only when enabled rules use it.
+- **Gradient Wave, Battery Gradient & Ambient Sync**: `RgbAction::GradientWave`, `RgbAction::BatteryGradient` (`/sys/class/power_supply/BAT*`), and low-FPS `RgbAction::AmbientSync` (`grim` / ImageMagick `import`).
 
 ## [3.1.0] - Previous Release
 - Desktop wallpaper and Waywallen RGB color sync with smooth Color Flow transitions.

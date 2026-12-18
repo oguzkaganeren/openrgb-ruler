@@ -1058,6 +1058,112 @@ impl RuleEditorView {
                         ),
                 )
             })
+            .when(self.action_tab == 9, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    ColorPicker::new(&self.color_picker)
+                                        .small()
+                                        .label(format!("#{}", self.color_hex)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Color B:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.))
+                                                .child(Input::new(&self.wave_hex_b_input).small()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Cycle (ms):"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .child(Input::new(&self.breathe_period_input).small()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Smoothly cycles between two colors via the persistent SDK worker."),
+                        ),
+                )
+            })
+            .when(self.action_tab == 10, |this| {
+                this.child(
+                    div()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Maps system battery capacity (/sys/class/power_supply/BAT*) from red (0%) → amber (50%) → green (100%)."),
+                )
+            })
+            .when(self.action_tab == 11, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Sample interval (ms):"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(88.))
+                                        .child(Input::new(&self.ambient_interval_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Samples screen average color using `grim` (Wayland) or ImageMagick `import` (X11)."),
+                        ),
+                )
+            })
     }
 
 }
