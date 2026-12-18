@@ -1,8 +1,9 @@
 use chrono::{Datelike, Local, Timelike};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, interval};
 
 use crate::model::{Rule, Trigger};
@@ -101,7 +102,7 @@ trait Login1Manager {
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Spawn all background watcher tasks. Called once at app startup.
-pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
+pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let r1 = rules.clone();
     let tx1 = event_tx.clone();
     let r2 = rules.clone();
@@ -151,7 +152,7 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 async fn evaluate_trigger(
     event: &Trigger,
     rules: &RwLock<Vec<Rule>>,
-    event_tx: &mpsc::Sender<WatcherEvent>,
+    event_tx: &UnboundedSender<WatcherEvent>,
 ) {
     if is_duplicate_trigger(event, Instant::now()) {
         return;
@@ -240,7 +241,7 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
 
 async fn screensaver_watcher(
     rules: Arc<RwLock<Vec<Rule>>>,
-    event_tx: mpsc::Sender<WatcherEvent>,
+    event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
     let connection = zbus::Connection::session().await?;
     let proxy = ScreenSaverProxy::new(&connection).await?;
@@ -310,7 +311,7 @@ async fn resolve_own_session_path(
 
 async fn login1_watcher(
     rules: Arc<RwLock<Vec<Rule>>>,
-    event_tx: mpsc::Sender<WatcherEvent>,
+    event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
     let connection = zbus::Connection::system().await?;
 
@@ -357,7 +358,7 @@ async fn login1_watcher(
 
 async fn sleep_watcher(
     rules: Arc<RwLock<Vec<Rule>>>,
-    event_tx: mpsc::Sender<WatcherEvent>,
+    event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
     let connection = zbus::Connection::system().await?;
     let proxy = Login1ManagerProxy::new(&connection).await?;
@@ -380,7 +381,7 @@ async fn sleep_watcher(
 
 async fn idle_watcher(
     rules: Arc<RwLock<Vec<Rule>>>,
-    event_tx: mpsc::Sender<WatcherEvent>,
+    event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
     let connection = zbus::Connection::system().await?;
 
@@ -439,7 +440,7 @@ async fn idle_watcher(
 
 // ── Process watcher (poll /proc every 1 s when process rules are active) ──────
 
-async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
+async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut prev: Option<HashSet<String>> = None;
     let mut ticker = interval(Duration::from_secs(1));
     ticker.tick().await;
@@ -505,7 +506,7 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<W
 
 // ── Time-of-day watcher (poll every 1 s, fire once per minute on :00) ────────
 
-async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
+async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut last_fired = String::new();
     let mut ticker = interval(Duration::from_secs(1));
     ticker.tick().await;
@@ -548,7 +549,7 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<Watc
 
 // ── Wallpaper watcher (poll lightweight fingerprint every 1.5 s when active) ─
 
-async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: mpsc::Sender<WatcherEvent>) {
+async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut prev_fingerprint: Option<String> = None;
     let mut ticker = interval(Duration::from_millis(1500));
     ticker.tick().await;

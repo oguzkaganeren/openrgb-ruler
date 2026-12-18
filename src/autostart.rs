@@ -1,9 +1,44 @@
 #[cfg(target_os = "linux")]
 fn autostart_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("~/.config"))
+    crate::config::user_config_root()
         .join("autostart")
         .join("openrgb-ruler.desktop")
+}
+
+/// Escape an argument for the Freedesktop Desktop Entry `Exec` field.
+pub fn escape_desktop_exec_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#'
+                        | '(' | ')' | '`'
+                )
+        });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn format_desktop_entry(exe_str: &str) -> String {
+    let escaped = escape_desktop_exec_arg(exe_str);
+    format!(
+        "[Desktop Entry]\nType=Application\nName=OpenRGB Ruler\nComment=Automated RGB lighting control rules via OpenRGB\nExec={escaped} --tray\nIcon=openrgb-ruler\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+    )
 }
 
 pub fn get_autostart() -> bool {
@@ -21,20 +56,13 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let path = autostart_path();
         if enabled {
             let exe = std::env::current_exe()
-                .map_err(|e| format!("Cannot determine executable path: {}", e))?;
+                .map_err(|e| format!("Cannot determine executable path: {e}"))?;
             let exe_str = exe.to_string_lossy();
-            let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=OpenRGB Ruler\nExec={exe_str} --tray\nX-GNOME-Autostart-enabled=true\n",
-            );
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create autostart dir: {}", e))?;
-            }
-            std::fs::write(&path, desktop)
-                .map_err(|e| format!("Failed to write .desktop file: {}", e))?;
+            let desktop = format_desktop_entry(&exe_str);
+            crate::config::write_file_atomic(&path, desktop.as_bytes())?;
         } else if path.exists() {
             std::fs::remove_file(&path)
-                .map_err(|e| format!("Failed to remove .desktop file: {}", e))?;
+                .map_err(|e| format!("Failed to remove .desktop file: {e}"))?;
         }
         Ok(())
     }
@@ -42,5 +70,25 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     {
         let _ = enabled;
         Err("Autostart is only supported on Linux".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_exec_escaping_handles_plain_and_spaced_paths() {
+        assert_eq!(
+            escape_desktop_exec_arg("/usr/bin/openrgb-ruler"),
+            "/usr/bin/openrgb-ruler"
+        );
+        assert_eq!(
+            escape_desktop_exec_arg("/home/my user/openrgb \"ruler\"/bin"),
+            "\"/home/my user/openrgb \\\"ruler\\\"/bin\""
+        );
+        let entry = format_desktop_entry("/opt/My Apps/openrgb-ruler");
+        assert!(entry.contains("Exec=\"/opt/My Apps/openrgb-ruler\" --tray"));
+        assert!(entry.contains("Icon=openrgb-ruler"));
     }
 }

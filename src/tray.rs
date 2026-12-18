@@ -1,5 +1,37 @@
 use ksni::menu::StandardItem;
-use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
+use tokio::sync::mpsc::UnboundedSender;
+
+const ICON_32_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+const ICON_64_PNG: &[u8] = include_bytes!("../icons/64x64.png");
+
+fn decode_argb32_icon(png_bytes: &[u8]) -> Option<ksni::Icon> {
+    let rgba = image::load_from_memory(png_bytes).ok()?.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    let mut data = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
+        // StatusNotifierItem expects ARGB32 in network (big-endian) byte order.
+        data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    Some(ksni::Icon {
+        width: width as i32,
+        height: height as i32,
+        data,
+    })
+}
+
+fn embedded_tray_icons() -> Vec<ksni::Icon> {
+    static ICONS: OnceLock<Vec<ksni::Icon>> = OnceLock::new();
+    ICONS
+        .get_or_init(|| {
+            [ICON_32_PNG, ICON_64_PNG]
+                .into_iter()
+                .filter_map(decode_argb32_icon)
+                .collect()
+        })
+        .clone()
+}
 
 #[derive(Debug, Clone)]
 pub enum TrayCmd {
@@ -13,18 +45,26 @@ pub enum TrayCmd {
 }
 
 pub struct AppTray {
-    sender: Sender<TrayCmd>,
+    sender: UnboundedSender<TrayCmd>,
 }
 
 impl AppTray {
-    pub fn new(sender: Sender<TrayCmd>) -> Self {
+    pub fn new(sender: UnboundedSender<TrayCmd>) -> Self {
         Self { sender }
     }
 }
 
 impl ksni::Tray for AppTray {
+    fn id(&self) -> String {
+        "openrgb-ruler".to_string()
+    }
+
     fn icon_name(&self) -> String {
-        "preferences-color".to_string()
+        "openrgb-ruler".to_string()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        embedded_tray_icons()
     }
 
     fn title(&self) -> String {

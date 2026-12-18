@@ -9,17 +9,17 @@ mod wallpaper;
 mod watcher;
 
 use std::env;
-use std::sync::mpsc;
 
 use app_state::new_shared_rules;
+use tokio::sync::mpsc;
 use tray::AppTray;
 
 fn main() {
     let start_in_tray = env::args().any(|a| a == "--tray");
 
-    let rules = new_shared_rules();
-    let (tray_tx, tray_rx) = mpsc::channel();
-    let (watcher_tx, watcher_rx) = mpsc::channel::<watcher::WatcherEvent>();
+    let (rules, startup_warning) = new_shared_rules();
+    let (tray_tx, tray_rx) = mpsc::unbounded_channel();
+    let (watcher_tx, watcher_rx) = mpsc::unbounded_channel::<watcher::WatcherEvent>();
 
     // ksni runs the system tray on its own D-Bus thread
     ksni::TrayService::new(AppTray::new(tray_tx)).spawn();
@@ -37,6 +37,6 @@ fn main() {
         });
     });
 
-    ui::run_app(start_in_tray, rules, tray_rx, watcher_rx);
+    ui::run_app(start_in_tray, rules, startup_warning, tray_rx, watcher_rx);
     openrgb::shutdown();
 }

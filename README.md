@@ -40,8 +40,9 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
 ## Requirements
 
 - Linux (Wayland or X11, Vulkan/OpenGL GPU driver, DBus session & system bus)
-- [`openrgb`](https://openrgb.org/) binary in `PATH`
+- [`openrgb`](https://openrgb.org/) binary in `PATH` (or a reachable OpenRGB SDK server)
 - OpenRGB udev permissions (or OpenRGB server running)
+- Optional: `ffmpeg` (and `ffprobe`) for sampling colors from video wallpapers (e.g. Waywallen / Wallpaper Engine)
 
 ## Build from Source
 
@@ -62,9 +63,17 @@ cargo build --release
 ./target/release/openrgb-ruler --tray
 ```
 
-## Rules Config
+## Rules Config & Environment Variables
 
-Rules are stored at `~/.config/openrgb-ruler/rules.json` (fully compatible with v1.x rule files).
+Rules are stored at `~/.config/openrgb-ruler/rules.json` (written atomically, fully compatible with v1.x rule files; corrupt files are automatically backed up to `rules.json.corrupt.<timestamp>`).
+
+Optional environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENRGB_HOST` | `127.0.0.1` | OpenRGB SDK server hostname/IP |
+| `OPENRGB_PORT` | `6742` | OpenRGB SDK server port |
+| `OPENRGB_WALLPAPER` | *(auto)* | Override wallpaper source (image path, package dir, or `#RRGGBB` hex) |
 
 ## Stack
 
@@ -72,7 +81,7 @@ Rules are stored at `~/.config/openrgb-ruler/rules.json` (fully compatible with 
 |-------|-----------|
 | UI | GPUI Kit (`gpui-kit` + `gpui-component` + `gpui-kit-assets`) |
 | Language | Rust (Edition 2024) |
-| RGB control | OpenRGB CLI (`--noautoconnect`) |
+| RGB control | Persistent OpenRGB SDK TCP client (managed `openrgb --server` + CLI fallback) |
 | System events | zbus (DBus), `/proc` polling |
 | System tray | ksni (StatusNotifierItem) |
 | Async runtime | Tokio + GPUI executor |

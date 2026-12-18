@@ -72,6 +72,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Run tests
+        run: cargo test
+
       - name: Build
         run: cargo build --release
 
@@ -112,6 +115,7 @@ jobs:
           name: OpenRGB Ruler v${{ steps.version.outputs.new_version }}
           draft: false
           prerelease: false
+          generate_release_notes: true
           files: dist/openrgb-ruler-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz
           body: |
             ## Changes in v${{ steps.version.outputs.new_version }}

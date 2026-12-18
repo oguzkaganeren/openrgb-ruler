@@ -11,6 +11,7 @@ Guidelines for AI coding agents working in the **OpenRGB Ruler** repository.
 - `src/main.rs` — Application entrypoint, tray service, Tokio watcher runtime, and OpenRGB shutdown hook.
 - `src/openrgb.rs` — Persistent OpenRGB SDK TCP client (`127.0.0.1:6742`, configurable via `OPENRGB_HOST` / `OPENRGB_PORT`) with automatic managed `openrgb --server` fallback and CLI fallback.
 - `src/watcher.rs` — Background D-Bus (`ScreenSaver`, `systemd-logind`), `/proc` process, idle, and time-of-day watchers with trigger deduplication and `spawn_blocking` execution.
+- `src/wallpaper.rs` — Desktop wallpaper detection (Waywallen / Wallpaper Engine, KDE Plasma, GNOME, Hyprland, XFCE, Cinnamon, MATE, `feh`, `nitrogen`, `OPENRGB_WALLPAPER`) and deterministic K-means RGB palette extraction.
 - `src/model.rs` — Rule, trigger, RGB action, and device target models (`rules.json` backward-compatible with v1.x single-`trigger` schema).
 - `src/app_state.rs` & `src/config.rs` — Thread-safe `SharedRules` state and `~/.config/openrgb-ruler/rules.json` persistence.
 - `src/ui/` — GPUI Kit UI (`mod.rs`, `state.rs`, `app_view.rs`, `rule_editor.rs`).

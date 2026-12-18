@@ -2,13 +2,14 @@ mod app_view;
 mod rule_editor;
 mod state;
 
-use std::sync::mpsc;
 use std::time::Duration;
 
+use chrono::Local;
 use gpui_kit::{
     component::{Theme, ThemeMode, TitleBar, WindowExt as _, notification::Notification},
     *,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app_state::{self, SharedRules};
 use crate::model::{DeviceTarget, RgbAction, WallpaperColorMode};
@@ -24,8 +25,9 @@ use state::{
 pub fn run_app(
     start_in_tray: bool,
     rules: SharedRules,
-    tray_rx: mpsc::Receiver<TrayCmd>,
-    watcher_rx: mpsc::Receiver<WatcherEvent>,
+    startup_warning: Option<String>,
+    mut tray_rx: UnboundedReceiver<TrayCmd>,
+    mut watcher_rx: UnboundedReceiver<WatcherEvent>,
 ) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -37,12 +39,33 @@ pub fn run_app(
             let store = cx.new(|_| AppStore::new(rules));
             cx.set_global(GlobalStore(store.clone()));
 
+            if let Some(ref warning) = startup_warning {
+                let timestamp = Local::now().format("%H:%M:%S").to_string();
+                store.update(cx, |s, cx| {
+                    s.record_activity(
+                        timestamp,
+                        "Config Recovery".to_string(),
+                        "Startup".to_string(),
+                        "Backed up rules.json".to_string(),
+                        Some(warning.clone()),
+                        cx,
+                    );
+                });
+            }
+
             // Initial non-blocking hardware & wallpaper discovery
             refresh_hardware_async(store.clone(), None, false, cx);
             refresh_wallpaper_async(store.clone(), None, false, cx);
 
             if !start_in_tray {
                 open_or_focus_main_window(cx);
+                if let Some(warning) = startup_warning.clone() {
+                    if let Some(win) = cx.windows().into_iter().next() {
+                        let _ = win.update(cx, |_, window, cx| {
+                            window.push_notification(Notification::error(warning), cx);
+                        });
+                    }
+                }
             }
 
             // Periodic OpenRGB CLI availability check (every 5 seconds)
@@ -71,17 +94,8 @@ pub fn run_app(
             // Push-based bridge: Watcher events -> live AppStore activity log
             {
                 let store_c = store.clone();
-                let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatcherEvent>();
-                std::thread::spawn(move || {
-                    while let Ok(ev) = watcher_rx.recv() {
-                        if ev_tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                });
-
                 cx.spawn(async move |cx: &mut AsyncApp| {
-                    while let Some(ev) = ev_rx.recv().await {
+                    while let Some(ev) = watcher_rx.recv().await {
                         cx.update(|cx| match ev {
                             WatcherEvent::RuleFired {
                                 rule_name,
@@ -117,17 +131,8 @@ pub fn run_app(
             // Push-based bridge: System Tray commands -> GPUI App & Window
             {
                 let store_c = store.clone();
-                let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<TrayCmd>();
-                std::thread::spawn(move || {
-                    while let Ok(cmd) = tray_rx.recv() {
-                        if cmd_tx.send(cmd).is_err() {
-                            break;
-                        }
-                    }
-                });
-
                 cx.spawn(async move |cx: &mut AsyncApp| {
-                    while let Some(cmd) = cmd_rx.recv().await {
+                    while let Some(cmd) = tray_rx.recv().await {
                         cx.update(|cx| match cmd {
                             TrayCmd::Show => {
                                 open_or_focus_main_window(cx);
@@ -139,33 +144,51 @@ pub fn run_app(
                                     });
                                 }
                             }
-                            TrayCmd::EnableAll => {
+                            TrayCmd::EnableAll | TrayCmd::DisableAll => {
+                                let enabled = matches!(cmd, TrayCmd::EnableAll);
                                 let handle = store_c.read(cx).rules.clone();
-                                if app_state::set_all_enabled(&handle, true).is_ok() {
-                                    store_c.update(cx, |_, cx| cx.notify());
-                                    if let Some(win) = cx.windows().into_iter().next() {
-                                        let _ = win.update(cx, |_, window, cx| {
-                                            window.push_notification(
-                                                Notification::success("All rules enabled"),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }
-                            }
-                            TrayCmd::DisableAll => {
-                                let handle = store_c.read(cx).rules.clone();
-                                if app_state::set_all_enabled(&handle, false).is_ok() {
-                                    store_c.update(cx, |_, cx| cx.notify());
-                                    if let Some(win) = cx.windows().into_iter().next() {
-                                        let _ = win.update(cx, |_, window, cx| {
-                                            window.push_notification(
-                                                Notification::success("All rules paused"),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }
+                                let store_bg = store_c.clone();
+                                cx.spawn(async move |cx: &mut AsyncApp| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            app_state::set_all_enabled(&handle, enabled)
+                                        })
+                                        .await;
+                                    cx.update(|cx| {
+                                        let active_win = cx.windows().into_iter().next();
+                                        match res {
+                                            Ok(()) => {
+                                                store_bg.update(cx, |_, cx| cx.notify());
+                                                let msg = if enabled {
+                                                    "All rules enabled"
+                                                } else {
+                                                    "All rules paused"
+                                                };
+                                                if let Some(win) = active_win {
+                                                    let _ = win.update(cx, |_, window, cx| {
+                                                        window.push_notification(
+                                                            Notification::success(msg),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                            Err(err) => {
+                                                eprintln!("[tray] Failed to update rules: {err}");
+                                                if let Some(win) = active_win {
+                                                    let _ = win.update(cx, |_, window, cx| {
+                                                        window.push_notification(
+                                                            Notification::error(err),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    });
+                                })
+                                .detach();
                             }
                             TrayCmd::SyncWallpaper => {
                                 let active_win = cx.windows().into_iter().next();

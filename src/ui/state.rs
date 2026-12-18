@@ -49,7 +49,7 @@ impl AppStore {
             rules,
             devices: Vec::new(),
             profiles: Vec::new(),
-            openrgb_available: openrgb::is_available(),
+            openrgb_available: false,
             hardware_refreshing: false,
             hardware_generation: 0,
             wallpaper_palette: None,

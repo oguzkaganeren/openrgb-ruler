@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::{
     AnimationDecoder, DynamicImage, GenericImageView, codecs::gif::GifDecoder,
@@ -468,20 +468,18 @@ fn sample_video_rgb_pixels(video_path: &Path) -> Vec<(u8, u8, u8)> {
     }
 
     let duration: f64 = if has_binary("ffprobe") {
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-            ])
-            .arg(video_path)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+        let mut cmd = Command::new("ffprobe");
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(video_path);
+        run_command_stdout_with_timeout(cmd, Duration::from_secs(5))
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<f64>().ok())
             .filter(|d| d.is_finite() && *d > 0.5)
             .unwrap_or(10.0)
     } else {
@@ -500,8 +498,8 @@ fn sample_video_rgb_pixels(video_path: &Path) -> Vec<(u8, u8, u8)> {
     let mut pixels = Vec::new();
     for ts in timestamps {
         let ts_arg = format!("{ts:.2}");
-        let Ok(out) = Command::new("ffmpeg")
-            .args(["-v", "error", "-ss", &ts_arg, "-i"])
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-ss", &ts_arg, "-i"])
             .arg(video_path)
             .args([
                 "-frames:v",
@@ -513,15 +511,14 @@ fn sample_video_rgb_pixels(video_path: &Path) -> Vec<(u8, u8, u8)> {
                 "-pix_fmt",
                 "rgb24",
                 "-",
-            ])
-            .output()
-        else {
-            break;
+            ]);
+        let Some(stdout) = run_command_stdout_with_timeout(cmd, Duration::from_secs(8)) else {
+            continue;
         };
-        if !out.status.success() || out.stdout.len() < 3 {
+        if stdout.len() < 3 {
             continue;
         }
-        for chunk in out.stdout.chunks_exact(3) {
+        for chunk in stdout.chunks_exact(3) {
             pixels.push((chunk[0], chunk[1], chunk[2]));
         }
     }
@@ -890,18 +887,62 @@ fn detect_nitrogen() -> Option<WallpaperSource> {
     None
 }
 
-fn run_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(bin).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn run_command_stdout_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().unwrap_or_default();
+    if status.is_some_and(|s| s.success()) {
+        Some(bytes)
+    } else {
+        None
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+}
+
+fn run_stdout(bin: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let bytes = run_command_stdout_with_timeout(cmd, COMMAND_TIMEOUT)?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }
 
 fn strip_quotes(s: &str) -> &str {
     let s = s.trim();
-    if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
+    {
         &s[1..s.len() - 1]
     } else {
         s
@@ -1613,6 +1654,16 @@ Color=6,182,212
                 scheme_color: Some((30, 54, 87)),
             }
         );
+    }
+
+    #[test]
+    fn strip_quotes_handles_single_quote_and_empty() {
+        assert_eq!(strip_quotes(""), "");
+        assert_eq!(strip_quotes("'"), "'");
+        assert_eq!(strip_quotes("\""), "\"");
+        assert_eq!(strip_quotes("''"), "");
+        assert_eq!(strip_quotes("\"hello\""), "hello");
+        assert_eq!(strip_quotes(" 'world' "), "world");
     }
 
     #[test]

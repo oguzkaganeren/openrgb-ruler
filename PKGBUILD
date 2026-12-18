@@ -16,6 +16,9 @@ depends=(
   'libxkbcommon'
   'openrgb'
 )
+optdepends=(
+  'ffmpeg: sample colors from video wallpapers (Waywallen / Wallpaper Engine)'
+)
 install=${pkgname}.install
 source=("https://github.com/oguzkaganeren/openrgb-ruler/releases/download/v${pkgver}/openrgb-ruler-v${pkgver}-linux-x86_64.tar.gz")
 sha256sums=('1a2701f0a895e2f0bad59dabc40089af6ac27486758ef0f1b1f0a6f244d34d0e')
