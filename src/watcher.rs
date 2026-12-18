@@ -388,6 +388,132 @@ fn select_matching_rules(
     selected
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimulationOutcome {
+    WouldFire,
+    Disabled,
+    ConditionFailed(String),
+    OnCooldown(u64),
+    StoppedBy(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulatedRule {
+    pub rule_name: String,
+    pub action_summary: String,
+    pub group: Option<String>,
+    pub outcome: SimulationOutcome,
+}
+
+fn first_failing_condition(
+    conditions: &[RuleCondition],
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+) -> Option<String> {
+    for cond in conditions {
+        let ok = match cond {
+            RuleCondition::TimeRange { start, end } => time_in_range(now_min, start, end),
+            RuleCondition::SessionLocked { locked } => is_locked == *locked,
+            RuleCondition::ProcessRunning {
+                process_name,
+                running,
+                match_mode,
+            } => {
+                let found = running_procs
+                    .is_some_and(|set| any_process_matches(set, process_name, *match_mode));
+                found == *running
+            }
+        };
+        if !ok {
+            return Some(cond.label());
+        }
+    }
+    None
+}
+
+fn simulate_trigger_with_state(
+    rules: &[Rule],
+    event: &Trigger,
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+    now_instant: Instant,
+    last_fired: &HashMap<String, Instant>,
+) -> Vec<SimulatedRule> {
+    let mut results = Vec::new();
+    let mut stopped_by: Option<String> = None;
+
+    for r in rules {
+        if !r.triggers.iter().any(|t| triggers_match(t, event)) {
+            continue;
+        }
+        let outcome = if let Some(ref blocker) = stopped_by {
+            SimulationOutcome::StoppedBy(blocker.clone())
+        } else if !r.enabled {
+            SimulationOutcome::Disabled
+        } else if let Some(reason) =
+            first_failing_condition(&r.conditions, now_min, is_locked, running_procs)
+        {
+            SimulationOutcome::ConditionFailed(reason)
+        } else if r.cooldown_secs > 0
+            && let Some(&prev) = last_fired.get(&r.id)
+            && now_instant.saturating_duration_since(prev) < Duration::from_secs(r.cooldown_secs)
+        {
+            let elapsed = now_instant.saturating_duration_since(prev).as_secs();
+            SimulationOutcome::OnCooldown(r.cooldown_secs.saturating_sub(elapsed))
+        } else {
+            if r.stop_on_match {
+                stopped_by = Some(r.name.clone());
+            }
+            SimulationOutcome::WouldFire
+        };
+
+        results.push(SimulatedRule {
+            rule_name: r.name.clone(),
+            action_summary: r.action.summary(),
+            group: r.group.clone(),
+            outcome,
+        });
+    }
+
+    results
+}
+
+/// Evaluate `event` against `rules` using current local time, lock state, cooldowns, and running processes
+/// without executing any OpenRGB actions.
+pub fn simulate_trigger_now(rules: &[Rule], event: &Trigger) -> Vec<SimulatedRule> {
+    let now = Local::now();
+    let now_min = (now.hour() * 60 + now.minute()) as u16;
+    let is_locked = IS_LOCKED.load(Ordering::Relaxed);
+    let need_procs = rules.iter().any(|r| {
+        r.triggers.iter().any(|t| triggers_match(t, event))
+            && r.conditions
+                .iter()
+                .any(|c| matches!(c, RuleCondition::ProcessRunning { .. }))
+    });
+    let running_procs = if need_procs {
+        Some(get_running_processes())
+    } else {
+        None
+    };
+    let last_fired = RULE_LAST_FIRED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    simulate_trigger_with_state(
+        rules,
+        event,
+        now_min,
+        is_locked,
+        running_procs.as_ref(),
+        Instant::now(),
+        &last_fired,
+    )
+}
+
 async fn run_matched_rule(
     name: String,
     action: RgbAction,
@@ -1846,5 +1972,51 @@ mod tests {
         assert!(!is_video_device_path("/dev/video"));
         assert!(!is_video_device_path("/dev/video0 (deleted)"));
         assert!(!is_video_device_path("/dev/null"));
+    }
+
+    #[test]
+    fn simulate_trigger_reports_all_outcomes() {
+        let make = |id: &str, enabled: bool, stop: bool, cooldown: u64, conds: Vec<RuleCondition>| Rule {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            triggers: vec![Trigger::SystemLock],
+            action: RgbAction::TurnOff,
+            device_target: DeviceTarget::All,
+            conditions: conds,
+            stop_on_match: stop,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: cooldown,
+            group: None,
+        };
+        let now = Instant::now();
+        let mut last = HashMap::new();
+        last.insert("cool".into(), now - Duration::from_secs(10));
+
+        let rules = vec![
+            make("off", false, false, 0, vec![]),
+            make(
+                "guarded",
+                true,
+                false,
+                0,
+                vec![RuleCondition::TimeRange {
+                    start: "22:00".into(),
+                    end: "06:00".into(),
+                }],
+            ),
+            make("cool", true, false, 60, vec![]),
+            make("winner", true, true, 0, vec![]),
+            make("blocked", true, false, 0, vec![]),
+        ];
+
+        let sim = simulate_trigger_with_state(&rules, &Trigger::SystemLock, 12 * 60, false, None, now, &last);
+        assert_eq!(sim.len(), 5);
+        assert_eq!(sim[0].outcome, SimulationOutcome::Disabled);
+        assert!(matches!(sim[1].outcome, SimulationOutcome::ConditionFailed(_)));
+        assert!(matches!(sim[2].outcome, SimulationOutcome::OnCooldown(_)));
+        assert_eq!(sim[3].outcome, SimulationOutcome::WouldFire);
+        assert_eq!(sim[4].outcome, SimulationOutcome::StoppedBy("winner".into()));
     }
 }

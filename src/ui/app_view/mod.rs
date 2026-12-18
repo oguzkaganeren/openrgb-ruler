@@ -91,6 +91,8 @@ pub struct AppView {
     set_proc_poll_input: Entity<InputState>,
     set_wp_poll_input: Entity<InputState>,
     settings_advanced_open: bool,
+    sim_last_trigger: Option<String>,
+    sim_results: Vec<crate::watcher::SimulatedRule>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -179,6 +181,8 @@ impl AppView {
             set_proc_poll_input,
             set_wp_poll_input,
             settings_advanced_open: false,
+            sim_last_trigger: None,
+            sim_results: Vec::new(),
             _subscriptions: subscriptions,
         }
     }

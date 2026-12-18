@@ -11,6 +11,7 @@ All notable changes to **OpenRGB Ruler** are documented in this file.
 - **Media & Camera Triggers**: `MediaPlaying` / `MediaPaused` via MPRIS D-Bus and `CameraActive` / `CameraInactive` ("On Air") via `/proc/<pid>/fd` scanning — polled only when enabled rules use them.
 - **Desktop Notifications** (`src/notify.rs`): Optional `org.freedesktop.Notifications` alerts on rule fires and OpenRGB errors, controlled in Settings (`desktop_notifications`).
 - **Activity Log Filtering**: Segmented `All` / `OK` / `Errors` status filter tabs alongside live search in the Activity tab.
+- **Dry-Run Rule Simulator**: `Simulate` dropdown in the Rules tab evaluates any system trigger against current local time, lock state, cooldowns, and running processes (non-blocking via `background_executor()`) without touching LED hardware.
 
 ## [3.1.0] - Previous Release
 - Desktop wallpaper and Waywallen RGB color sync with smooth Color Flow transitions.

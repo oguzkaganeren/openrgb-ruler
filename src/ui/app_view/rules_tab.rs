@@ -1,6 +1,25 @@
 use super::*;
 
 impl AppView {
+    pub(super) fn run_simulation(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
+        let rules = self.store.read(cx).all_rules();
+        let label = trigger.label();
+        self.sim_last_trigger = Some(label);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { crate::watcher::simulate_trigger_now(&rules, &trigger) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sim_results = results;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_rules_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(cx);
         let snap = self.store.read(cx);
@@ -160,6 +179,7 @@ impl AppView {
         let store_for_menu = self.store.clone();
         let store_for_templates = self.store.clone();
         let store_for_groups = self.store.clone();
+        let view_for_sim = cx.entity().clone();
         let rule_groups = app_state::list_groups(&self.store.read(cx).rules);
         let has_rules = total_count > 0;
         let kpi_surface = if p.is_dark {
@@ -273,6 +293,53 @@ impl AppView {
                                                                 }
                                                             }
                                                         }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                )
+                            })
+                            .when(has_rules, |this| {
+                                this.child(
+                                    Button::new("rules-sim-btn")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Activity)
+                                        .label("Simulate")
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopRight,
+                                            move |mut menu, _, _| {
+                                                let triggers = [
+                                                    Trigger::SystemLock,
+                                                    Trigger::SystemUnlock,
+                                                    Trigger::SessionActive,
+                                                    Trigger::Suspend,
+                                                    Trigger::Resume,
+                                                    Trigger::WallpaperChanged,
+                                                    Trigger::PowerAc,
+                                                    Trigger::PowerBattery,
+                                                    Trigger::ThemeDark,
+                                                    Trigger::ThemeLight,
+                                                    Trigger::MediaPlaying,
+                                                    Trigger::MediaPaused,
+                                                    Trigger::CameraActive,
+                                                    Trigger::CameraInactive,
+                                                ];
+                                                for trig in triggers {
+                                                    let v = view_for_sim.clone();
+                                                    let t = trig.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(trig.label())
+                                                            .icon(IconName::Play)
+                                                            .on_click(move |_, _, cx| {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.run_simulation(
+                                                                        t.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
                                                     );
                                                 }
                                                 menu
@@ -677,6 +744,121 @@ impl AppView {
                                         })),
                                 ),
                         ),
+                )
+            })
+            .when_some(self.sim_last_trigger.clone(), |this, trig_label| {
+                this.child(
+                    v_flex()
+                        .rounded(px(12.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Activity)
+                                                .xsmall()
+                                                .text_color(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(p.text)
+                                                .child(format!("Dry-run: {trig_label}")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("sim-dismiss-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sim_last_trigger = None;
+                                            this.sim_results.clear();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(if self.sim_results.is_empty() {
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("No rules subscribe to this trigger.")
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap_1p5()
+                                .children(self.sim_results.iter().map(|res| {
+                                    let (badge, color) = match &res.outcome {
+                                        crate::watcher::SimulationOutcome::WouldFire => {
+                                            ("Would fire".to_string(), p.success)
+                                        }
+                                        crate::watcher::SimulationOutcome::Disabled => {
+                                            ("Disabled".to_string(), p.text_dim)
+                                        }
+                                        crate::watcher::SimulationOutcome::ConditionFailed(r) => {
+                                            (format!("Guard failed: {r}"), p.danger)
+                                        }
+                                        crate::watcher::SimulationOutcome::OnCooldown(s) => {
+                                            (format!("Cooldown ({s}s left)"), p.text_muted)
+                                        }
+                                        crate::watcher::SimulationOutcome::StoppedBy(b) => {
+                                            (format!("Stopped by {b}"), p.text_muted)
+                                        }
+                                    };
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .child(res.rule_name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_dim)
+                                                        .truncate()
+                                                        .child(format!("→ {}", res.action_summary)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .flex_shrink_0()
+                                                .text_color(color)
+                                                .child(badge),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
                 )
             })
             .child(cards_content)
