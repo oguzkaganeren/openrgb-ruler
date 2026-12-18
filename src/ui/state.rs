@@ -29,7 +29,7 @@ pub struct ActivityEntry {
 pub struct AppStore {
     pub rules: SharedRules,
     pub settings: AppSettings,
-    pub tray_handle: ksni::Handle<AppTray>,
+    pub tray_handle: Option<ksni::blocking::Handle<AppTray>>,
     pub devices: Vec<RgbDevice>,
     pub profiles: Vec<String>,
     pub openrgb_available: bool,
@@ -48,7 +48,11 @@ pub struct GlobalStore(pub Entity<AppStore>);
 impl Global for GlobalStore {}
 
 impl AppStore {
-    pub fn new(rules: SharedRules, settings: AppSettings, tray_handle: ksni::Handle<AppTray>) -> Self {
+    pub fn new(
+        rules: SharedRules,
+        settings: AppSettings,
+        tray_handle: Option<ksni::blocking::Handle<AppTray>>,
+    ) -> Self {
         Self {
             rules,
             settings,
@@ -74,19 +78,26 @@ impl AppStore {
         app_state::get_rules(&self.rules)
     }
 
-    pub fn sync_tray(&self, window_visible: bool) {
+    pub fn sync_tray(&self, window_visible: bool, cx: &App) {
+        let Some(handle) = self.tray_handle.clone() else {
+            return;
+        };
         let rules = app_state::get_rules(&self.rules);
         let total_rules = rules.len();
         let active_rules = rules.iter().filter(|r| r.enabled).count();
         let profiles = self.profiles.clone();
         let mode_label = self.settings.wallpaper_mode.label().to_string();
-        self.tray_handle.update(|tray| {
-            tray.window_visible = window_visible;
-            tray.active_rules = active_rules;
-            tray.total_rules = total_rules;
-            tray.profiles = profiles;
-            tray.wallpaper_mode_label = mode_label;
-        });
+        cx.background_executor()
+            .spawn(async move {
+                handle.update(|tray| {
+                    tray.window_visible = window_visible;
+                    tray.active_rules = active_rules;
+                    tray.total_rules = total_rules;
+                    tray.profiles = profiles;
+                    tray.wallpaper_mode_label = mode_label;
+                });
+            })
+            .detach();
     }
 
     pub fn record_activity(
@@ -328,7 +339,7 @@ pub fn save_settings_async(store: Entity<AppStore>, next: AppSettings, cx: &mut 
         cx.notify();
     });
     let visible = !cx.windows().is_empty();
-    store.read(cx).sync_tray(visible);
+    store.read(cx).sync_tray(visible, cx);
 
     watcher::configure_poll_intervals(proc_ms, wp_ms);
     cx.spawn(async move |cx: &mut AsyncApp| {

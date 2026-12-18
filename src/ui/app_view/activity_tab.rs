@@ -2,41 +2,68 @@ use super::*;
 
 impl AppView {
     pub(super) fn render_activity_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let entries = self.store.read(cx).activity.clone();
-        let has_entries = !entries.is_empty();
+        let p = self.palette(cx);
+        let all_entries = self.store.read(cx).activity.clone();
+        let total = all_entries.len();
+        let has_entries = total > 0;
+        let query = self.search_query.trim().to_lowercase();
+
+        let entries: Vec<_> = if query.is_empty() {
+            all_entries
+        } else {
+            all_entries
+                .into_iter()
+                .filter(|e| {
+                    format!(
+                        "{} {} {} {}",
+                        e.rule_name,
+                        e.trigger_label,
+                        e.action_label,
+                        e.error.as_deref().unwrap_or("")
+                    )
+                    .to_lowercase()
+                    .contains(&query)
+                })
+                .collect()
+        };
 
         v_flex()
+            .id("activity-scroll")
             .size_full()
-            .p_6()
-            .gap_4()
+            .overflow_y_scrollbar()
+            .px_7()
+            .py_6()
+            .gap_5()
             .child(
                 h_flex()
                     .justify_between()
-                    .items_center()
+                    .items_end()
+                    .gap_4()
                     .child(
                         v_flex()
-                            .gap_1()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .text_xl()
+                                    .text_size(px(24.))
                                     .font_bold()
-                                    .text_color(theme.foreground)
-                                    .child("Live Activity Log"),
+                                    .text_color(p.text)
+                                    .child("Activity"),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Real-time record of triggered rules, manual runs, and OpenRGB execution results."),
-                            ),
+                            .child(div().text_xs().text_color(p.text_muted).child(if total == 0 {
+                                "Recent rule executions and manual actions".to_string()
+                            } else {
+                                format!(
+                                    "{total} event{} recorded",
+                                    if total == 1 { "" } else { "s" }
+                                )
+                            })),
                     )
                     .child(
                         Button::new("clear-log-btn")
                             .outline()
                             .small()
                             .icon(IconName::Trash)
-                            .label("Clear Log")
+                            .label("Clear")
                             .disabled(!has_entries)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.store.update(cx, |s, cx| s.clear_activity(cx));
@@ -48,6 +75,7 @@ impl AppView {
                 div()
                     .flex_1()
                     .flex()
+                    .pt_4()
                     .child(
                         Empty::new().border_1().header(
                             EmptyHeader::new()
@@ -56,103 +84,125 @@ impl AppView {
                                         .with_variant(EmptyMediaVariant::Icon)
                                         .child(Icon::new(IconName::Activity).large()),
                                 )
-                                .title(EmptyTitle::new().child("No rule executions recorded yet"))
+                                .title(EmptyTitle::new().child("No activity yet"))
                                 .description(EmptyDescription::new().child(
-                                    "Background DBus, process, idle, and schedule watchers are active. Events will appear here as rules fire.",
+                                    "Background watchers are active. Events will appear here as rules fire.",
                                 )),
                         ),
                     )
                     .into_any_element()
+            } else if entries.is_empty() {
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .py_6()
+                    .child("No events match your search.")
+                    .into_any_element()
             } else {
+                // Kopuz Library-style clean columnar table
                 v_flex()
-                    .id("activity-scroll")
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .pr_2()
-                    .gap_2()
+                    .rounded(px(12.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(p.border)
+                            .bg(p.surface_subtle.opacity(0.65))
+                            .child(div().w(px(210.)).child(micro_label("Rule", p.text_dim)))
+                            .child(div().flex_1().min_w_0().child(micro_label("Trigger", p.text_dim)))
+                            .child(div().flex_1().min_w_0().child(micro_label("Action", p.text_dim)))
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex()
+                                    .justify_end()
+                                    .child(micro_label("Time", p.text_dim)),
+                            ),
+                    )
                     .children(entries.into_iter().enumerate().map(|(idx, entry)| {
                         let is_err = entry.error.is_some();
                         v_flex()
                             .id(("act-row", idx))
+                            .when(idx > 0, |this| this.border_t_1().border_color(p.border))
+                            .px_4()
+                            .py_3()
                             .gap_1p5()
-                            .p_3()
-                            .rounded(theme.radius_tokens().lg)
-                            .bg(theme.secondary.opacity(0.28))
-                            .border_1()
-                            .border_color(if is_err {
-                                theme.danger.opacity(0.6)
-                            } else {
-                                theme.border
-                            })
+                            .hover(move |s| s.bg(p.surface_hover))
                             .child(
                                 h_flex()
-                                    .justify_between()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_3()
+                                    .min_w_0()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .w(px(210.))
+                                            .flex_shrink_0()
                                             .items_center()
+                                            .gap_2p5()
                                             .min_w_0()
-                                            .flex_1()
-                                            .child(div().size(px(8.)).rounded_full().bg(
-                                                if is_err { theme.danger } else { theme.success },
-                                            ))
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(entry.timestamp),
+                                                div().size(px(7.)).flex_shrink_0().rounded_full().bg(
+                                                    if is_err { p.danger } else { p.success },
+                                                ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .font_semibold()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
                                                     .truncate()
-                                                    .text_color(theme.foreground)
+                                                    .text_color(p.text)
                                                     .child(entry.rule_name),
                                             ),
                                     )
-                                    .child(if is_err {
-                                        Tag::danger().outline().xsmall().child("Failed")
-                                    } else {
-                                        Tag::success().outline().xsmall().child("Executed")
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .pl_4()
-                                    .gap_2()
-                                    .items_center()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .text_color(p.text_muted)
                                             .child(entry.trigger_label),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("→"),
+                                            .truncate()
+                                            .font_medium()
+                                            .text_color(p.text.opacity(0.88))
+                                            .child(entry.action_label),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(theme.foreground)
-                                            .child(entry.action_label),
+                                            .w(px(64.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_dim)
+                                            .child(entry.timestamp),
                                     ),
                             )
                             .when_some(entry.error, |this, err| {
                                 this.child(
                                     div()
                                         .ml_4()
-                                        .p_2()
-                                        .rounded(theme.radius_tokens().sm)
-                                        .bg(theme.danger.opacity(0.12))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.))
+                                        .bg(p.danger.opacity(0.10))
+                                        .border_1()
+                                        .border_color(p.danger.opacity(0.28))
                                         .text_xs()
-                                        .text_color(theme.danger)
+                                        .text_color(p.danger)
                                         .child(err),
                                 )
                             })

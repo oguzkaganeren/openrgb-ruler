@@ -4,70 +4,81 @@ impl RuleEditorView {
     pub(super) fn render_triggers_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let count = self.triggers.len();
-        let badge_text = if count == 0 {
-            "None added yet".to_string()
-        } else if count == 1 {
-            "1 trigger active".to_string()
-        } else {
-            format!("{count} triggers (any matches)")
+        let active_types = match self.trigger_category {
+            1 => TRIGGER_APP_TIME,
+            2 => TRIGGER_POWER_THEME,
+            _ => TRIGGER_SESSION,
         };
 
         v_flex()
             .gap_3()
-            .p_3p5()
-            .rounded(theme.radius_tokens().lg)
-            .bg(theme.secondary.opacity(0.32))
-            .border_1()
-            .border_color(theme.border)
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("TRIGGERS"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Triggers"),
+                            )
+                            .when(count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground.opacity(0.8))
+                                        .child(if count == 1 {
+                                            "1 added".to_string()
+                                        } else {
+                                            format!("{count} added (any matches)")
+                                        }),
+                                )
+                            }),
                     )
-                    .child(if count == 0 {
-                        Tag::warning().outline().small().child(badge_text)
-                    } else {
-                        Tag::info().outline().small().child(badge_text)
-                    }),
+                    .child(
+                        TabBar::new("trig-cat-tabs")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(self.trigger_category)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.trigger_category = *ix;
+                                let first = match *ix {
+                                    1 => TRIGGER_APP_TIME[0].0,
+                                    2 => TRIGGER_POWER_THEME[0].0,
+                                    _ => TRIGGER_SESSION[0].0,
+                                };
+                                this.selected_trigger_type = first;
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Session"))
+                            .child(Tab::new().label("App & Time"))
+                            .child(Tab::new().label("Power & Theme")),
+                    ),
             )
             .when(!self.triggers.is_empty(), |this| {
                 this.child(
-                    v_flex().gap_1p5().children(
+                    h_flex().flex_wrap().gap_1p5().children(
                         self.triggers.iter().enumerate().map(|(idx, trig)| {
                             h_flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
+                                .gap_1()
+                                .pl_2p5()
+                                .pr_1()
+                                .py_0p5()
                                 .rounded(theme.radius_tokens().md)
-                                .bg(theme.background)
+                                .bg(theme.secondary.opacity(0.35))
                                 .border_1()
                                 .border_color(theme.border)
                                 .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            Icon::new(IconName::Zap)
-                                                .xsmall()
-                                                .text_color(theme.info),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .truncate()
-                                                .text_color(theme.foreground)
-                                                .child(trig.label()),
-                                        ),
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(trig.label()),
                                 )
                                 .child(
                                     Button::new(("remove-trig", idx))
@@ -85,7 +96,7 @@ impl RuleEditorView {
                     ),
                 )
             })
-            .child(v_flex().gap_1p5().children(TRIGGER_TYPES.chunks(3).enumerate().map(
+            .child(v_flex().gap_1p5().children(active_types.chunks(3).enumerate().map(
                 |(row_idx, row)| {
                     h_flex()
                         .id(("trig-grid-row", row_idx))
@@ -333,10 +344,10 @@ impl RuleEditorView {
             .child(
                 h_flex().justify_end().child(
                     Button::new("add-trigger-btn")
-                        .primary()
+                        .outline()
                         .small()
                         .icon(IconName::Plus)
-                        .label("Add Trigger to Rule")
+                        .label("Add Trigger")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.add_current_trigger(window, cx);
                         })),

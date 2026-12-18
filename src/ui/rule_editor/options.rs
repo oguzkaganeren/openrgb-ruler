@@ -3,26 +3,74 @@ use super::*;
 impl RuleEditorView {
     pub(super) fn render_options_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        v_flex()
-            .gap_3()
-            .p_3()
-            .rounded(theme.radius_tokens().lg)
-            .bg(theme.secondary.opacity(0.35))
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child("CONDITIONS & OPTIONS"),
+        let active_count = self.conditions.len()
+            + usize::from(self.run_on_startup)
+            + usize::from(self.stop_on_match)
+            + usize::from(
+                self.delay_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|v| v > 0),
             )
+            + usize::from(
+                self.cooldown_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|v| v > 0),
+            );
+
+        Collapsible::new()
+            .open(self.advanced_open)
             .child(
+                h_flex()
+                    .id("editor-advanced-toggle")
+                    .cursor_pointer()
+                    .gap_1p5()
+                    .items_center()
+                    .py_0p5()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.advanced_open = !this.advanced_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if self.advanced_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.muted_foreground)
+                            .child("Conditions & options"),
+                    )
+                    .when(active_count > 0 && !self.advanced_open, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground.opacity(0.8))
+                                .child(format!("· {active_count} active")),
+                        )
+                    }),
+            )
+            .content(
+                v_flex()
+                    .pt_2p5()
+                    .gap_3()
+                    .child(
                 v_flex()
                     .gap_2()
-                    .p_2p5()
+                    .p_3()
                     .rounded(theme.radius_tokens().md)
-                    .bg(theme.background)
+                    .bg(theme.secondary.opacity(0.14))
                     .border_1()
                     .border_color(theme.border)
                     .child(
@@ -228,6 +276,7 @@ impl RuleEditorView {
                             )
                             .child(div().w(px(76.)).child(Input::new(&self.cooldown_input).small())),
                     ),
+            ),
             )
     }
 }

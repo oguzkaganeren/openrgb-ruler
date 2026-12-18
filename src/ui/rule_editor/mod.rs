@@ -8,10 +8,12 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
+        collapsible::Collapsible,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
         h_flex,
         input::{Input, InputState},
         scroll::ScrollableElement as _,
+        separator::Separator,
         slider::{Slider, SliderEvent, SliderState, SliderValue},
         tab::{Tab, TabBar},
         tag::Tag,
@@ -40,22 +42,28 @@ mod options;
 mod targets;
 mod triggers;
 
-const TRIGGER_TYPES: &[(usize, &str)] = &[
+const TRIGGER_SESSION: &[(usize, &str)] = &[
     (0, "System Lock"),
     (1, "System Unlock"),
-    (8, "Time of Day"),
-    (2, "Process Start"),
-    (3, "Process Stop"),
     (4, "Session Idle"),
     (5, "Session Active"),
     (6, "Suspend"),
     (7, "Resume"),
-    (9, "Wallpaper Changed"),
+];
+
+const TRIGGER_APP_TIME: &[(usize, &str)] = &[
+    (8, "Time of Day"),
+    (2, "Process Start"),
+    (3, "Process Stop"),
+    (9, "Wallpaper"),
+];
+
+const TRIGGER_POWER_THEME: &[(usize, &str)] = &[
     (10, "AC Power"),
     (11, "On Battery"),
     (12, "Battery Low"),
-    (13, "Theme: Dark"),
-    (14, "Theme: Light"),
+    (13, "Dark Theme"),
+    (14, "Light Theme"),
 ];
 
 const ACTION_TYPES: &[(usize, &str)] = &[
@@ -120,6 +128,7 @@ pub struct RuleEditorView {
     brightness_slider: Entity<SliderState>,
 
     triggers: Vec<Trigger>,
+    trigger_category: usize,
     selected_trigger_type: usize,
     process_match_mode: ProcessMatchMode,
     running_processes: Vec<String>,
@@ -158,6 +167,7 @@ pub struct RuleEditorView {
     run_on_startup: bool,
     delay_input: Entity<InputState>,
     cooldown_input: Entity<InputState>,
+    advanced_open: bool,
 
     error_message: Option<String>,
     info_message: Option<String>,
@@ -209,29 +219,11 @@ impl RuleEditorView {
             let e_save = editor_for_footer.clone();
 
             sheet
-                .size(px(580.))
+                .size(px(540.))
                 .resizable(false)
                 .overlay(true)
                 .overlay_closable(true)
-                .title(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Icon::new(if is_edit {
-                                IconName::Pencil
-                            } else {
-                                IconName::Sparkles
-                            })
-                            .small()
-                            .text_color(cx.theme().primary),
-                        )
-                        .child(if is_edit {
-                            "Edit Automation Rule"
-                        } else {
-                            "Create Automation Rule"
-                        }),
-                )
+                .title(if is_edit { "Edit Rule" } else { "New Rule" })
                 .child(editor_for_body.clone())
                 .footer(
                     h_flex()
@@ -402,6 +394,11 @@ impl RuleEditorView {
         let initial_run_on_startup = existing.as_ref().is_some_and(|r| r.run_on_startup);
         let initial_delay = existing.as_ref().map(|r| r.delay_secs).unwrap_or(0);
         let initial_cooldown = existing.as_ref().map(|r| r.cooldown_secs).unwrap_or(0);
+        let has_advanced = !initial_conditions.is_empty()
+            || initial_stop_on_match
+            || initial_run_on_startup
+            || initial_delay > 0
+            || initial_cooldown > 0;
         let initial_transition = match existing.as_ref().map(|r| &r.action) {
             Some(RgbAction::SetColor { transition_ms, .. }) => *transition_ms,
             _ => 0,
@@ -575,6 +572,7 @@ impl RuleEditorView {
             color_picker,
             brightness_slider,
             triggers: initial_triggers,
+            trigger_category: 0,
             selected_trigger_type: 0,
             process_match_mode: ProcessMatchMode::Exact,
             running_processes: Vec::new(),
@@ -609,6 +607,7 @@ impl RuleEditorView {
             run_on_startup: initial_run_on_startup,
             delay_input,
             cooldown_input,
+            advanced_open: has_advanced,
             error_message: None,
             info_message: None,
             testing_action: false,
@@ -1211,7 +1210,7 @@ impl RuleEditorView {
 
         if self.triggers.is_empty() {
             self.error_message =
-                Some("Add at least one trigger using '+ Add Trigger to Rule' before saving.".into());
+                Some("Add at least one trigger using '+ Add Trigger' before saving.".into());
             cx.notify();
             return;
         }
@@ -1357,17 +1356,21 @@ impl Render for RuleEditorView {
                     .child(
                         div()
                             .text_xs()
-                            .font_semibold()
+                            .font_medium()
                             .text_color(theme.muted_foreground)
-                            .child("RULE NAME"),
+                            .child("Name"),
                     )
                     .child(Input::new(&self.name_input)),
             )
+            .child(Separator::horizontal())
             .child(self.render_triggers_section(cx))
+            .child(Separator::horizontal())
             .child(self.render_action_section(cx))
             .when(show_target_section, |this| {
-                this.child(self.render_devices_section(cx))
+                this.child(Separator::horizontal())
+                    .child(self.render_devices_section(cx))
             })
+            .child(Separator::horizontal())
             .child(self.render_options_section(cx))
     }
 }

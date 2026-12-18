@@ -53,7 +53,12 @@ impl AppView {
             .trim()
             .parse::<u64>()
         else {
-            push_toast(window, "Process poll interval must be 250–10000 ms.", true, cx);
+            push_toast(
+                window,
+                "Process poll interval must be 250–10000 ms.",
+                true,
+                cx,
+            );
             return;
         };
         let Ok(wallpaper_poll_ms) = self
@@ -63,7 +68,12 @@ impl AppView {
             .trim()
             .parse::<u64>()
         else {
-            push_toast(window, "Wallpaper poll interval must be 500–30000 ms.", true, cx);
+            push_toast(
+                window,
+                "Wallpaper poll interval must be 500–30000 ms.",
+                true,
+                cx,
+            );
             return;
         };
 
@@ -87,8 +97,9 @@ impl AppView {
         self.quick_wallpaper_mode = def.wallpaper_mode;
         self.set_host_input
             .update(cx, |i, cx| i.set_value(def.openrgb_host.clone(), window, cx));
-        self.set_port_input
-            .update(cx, |i, cx| i.set_value(def.openrgb_port.to_string(), window, cx));
+        self.set_port_input.update(cx, |i, cx| {
+            i.set_value(def.openrgb_port.to_string(), window, cx)
+        });
         self.set_wp_bright_input.update(cx, |i, cx| {
             i.set_value(def.wallpaper_brightness.to_string(), window, cx)
         });
@@ -103,14 +114,14 @@ impl AppView {
         self.set_wp_poll_input.update(cx, |i, cx| {
             i.set_value(def.wallpaper_poll_ms.to_string(), window, cx)
         });
-        Theme::change(ThemeMode::Dark, Some(window), cx);
+        apply_theme(true, Some(window), cx);
         save_settings_async(self.store.clone(), def, cx);
         push_toast(window, "Settings reset to defaults", false, cx);
     }
 
     pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let is_dark = theme.is_dark();
+        let p = self.palette(cx);
+        let is_dark = p.is_dark;
         let wp_mode_idx = match self.quick_wallpaper_mode {
             WallpaperColorMode::Vibrant => 0,
             WallpaperColorMode::Dominant => 1,
@@ -118,244 +129,387 @@ impl AppView {
             WallpaperColorMode::Flow => 3,
         };
 
+        let card = || {
+            v_flex()
+                .rounded(px(12.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden()
+        };
+
         v_flex()
             .id("settings-tab-scroll")
             .size_full()
             .overflow_y_scrollbar()
-            .p_6()
-            .gap_5()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_bold()
-                                    .text_color(theme.foreground)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Saved automatically to ~/.config/openrgb-ruler/settings.json"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("settings-reset-btn")
-                                    .outline()
-                                    .small()
-                                    .label("Reset Defaults")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_settings_defaults(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-save-btn")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Check)
-                                    .label("Save Settings")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_settings_form(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            .px_7()
+            .py_6()
             .child(
                 v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded(theme.radius_tokens().lg)
-                    .bg(theme.secondary.opacity(0.35))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("APPEARANCE"),
-                    )
+                    .w_full()
+                    .max_w(px(680.))
+                    .gap_6()
                     .child(
                         h_flex()
                             .justify_between()
-                            .items_center()
+                            .items_end()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child("Color theme"),
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_bold()
+                                            .text_color(p.text)
+                                            .child("Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("~/.config/openrgb-ruler/settings.json"),
+                                    ),
                             )
                             .child(
-                                TabBar::new("settings-theme-tabs")
-                                    .segmented()
-                                    .small()
-                                    .selected_index(usize::from(!is_dark))
-                                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                                        let dark = *ix == 0;
-                                        Theme::change(
-                                            if dark {
-                                                ThemeMode::Dark
-                                            } else {
-                                                ThemeMode::Light
-                                            },
-                                            Some(window),
-                                            cx,
-                                        );
-                                        let mut s = this.store.read(cx).settings.clone();
-                                        s.dark_mode = dark;
-                                        save_settings_async(this.store.clone(), s, cx);
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("settings-reset-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("Reset")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reset_settings_defaults(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-save-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Check)
+                                            .label("Save")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_settings_form(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(micro_label("General", p.text_dim))
+                            .child(
+                                card()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_medium()
+                                                            .text_color(p.text)
+                                                            .child("Start on login"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Launch minimized in the system tray"),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("autostart-switch")
+                                                    .small()
+                                                    .checked(self.autostart_enabled)
+                                                    .on_change(cx.listener(
+                                                        |this, checked: &bool, window, cx| {
+                                                            this.toggle_autostart(
+                                                                *checked, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(Separator::horizontal())
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_medium()
+                                                            .text_color(p.text)
+                                                            .child("Appearance"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Switch between obsidian dark and crisp light"),
+                                                    ),
+                                            )
+                                            .child(
+                                                TabBar::new("settings-theme-tabs")
+                                                    .segmented()
+                                                    .small()
+                                                    .selected_index(usize::from(!is_dark))
+                                                    .on_click(cx.listener(
+                                                        |this, ix: &usize, window, cx| {
+                                                            let dark = *ix == 0;
+                                                            apply_theme(dark, Some(window), cx);
+                                                            let mut s = this
+                                                                .store
+                                                                .read(cx)
+                                                                .settings
+                                                                .clone();
+                                                            s.dark_mode = dark;
+                                                            save_settings_async(
+                                                                this.store.clone(),
+                                                                s,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(Tab::new().label("Dark"))
+                                                    .child(Tab::new().label("Light")),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(micro_label("OpenRGB Server", p.text_dim))
+                            .child(
+                                card().child(
+                                    v_flex()
+                                        .gap_2p5()
+                                        .p_4()
+                                        .child(
+                                            h_flex()
+                                                .gap_3()
+                                                .items_center()
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_muted)
+                                                                .child("Host"),
+                                                        )
+                                                        .child(
+                                                            Input::new(&self.set_host_input)
+                                                                .small(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .w(px(120.))
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_muted)
+                                                                .child("Port"),
+                                                        )
+                                                        .child(
+                                                            Input::new(&self.set_port_input)
+                                                                .small(),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_dim)
+                                                .child("Overridden by OPENRGB_HOST and OPENRGB_PORT when set."),
+                                        ),
+                                ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(micro_label("Wallpaper Sync", p.text_dim))
+                            .child(
+                                card()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
+                                                    .text_color(p.text)
+                                                    .child("Default mode"),
+                                            )
+                                            .child(
+                                                TabBar::new("settings-wp-mode")
+                                                    .segmented()
+                                                    .small()
+                                                    .selected_index(wp_mode_idx)
+                                                    .on_click(cx.listener(
+                                                        |this, ix: &usize, _, cx| {
+                                                            this.quick_wallpaper_mode = match *ix {
+                                                                1 => WallpaperColorMode::Dominant,
+                                                                2 => WallpaperColorMode::Palette,
+                                                                3 => WallpaperColorMode::Flow,
+                                                                _ => WallpaperColorMode::Vibrant,
+                                                            };
+                                                            let mut s = this
+                                                                .store
+                                                                .read(cx)
+                                                                .settings
+                                                                .clone();
+                                                            s.wallpaper_mode =
+                                                                this.quick_wallpaper_mode;
+                                                            save_settings_async(
+                                                                this.store.clone(),
+                                                                s,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(Tab::new().label("Vibrant"))
+                                                    .child(Tab::new().label("Dominant"))
+                                                    .child(Tab::new().label("Palette"))
+                                                    .child(Tab::new().label("Flow")),
+                                            ),
+                                    )
+                                    .child(Separator::horizontal())
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
+                                                    .text_color(p.text)
+                                                    .child("Brightness (%)"),
+                                            )
+                                            .child(
+                                                div().w(px(96.)).child(
+                                                    Input::new(&self.set_wp_bright_input).small(),
+                                                ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Collapsible::new()
+                            .open(self.settings_advanced_open)
+                            .child(
+                                h_flex()
+                                    .id("settings-advanced-toggle")
+                                    .cursor_pointer()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .py_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_advanced_open = !this.settings_advanced_open;
+                                        cx.notify();
                                     }))
-                                    .child(Tab::new().label("Dark"))
-                                    .child(Tab::new().label("Light")),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded(theme.radius_tokens().lg)
-                    .bg(theme.secondary.opacity(0.35))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("OPENRGB SDK SERVER"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Host"))
-                                    .child(Input::new(&self.set_host_input).small()),
+                                    .child(
+                                        Icon::new(if self.settings_advanced_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.))
+                                        .text_color(p.text_dim),
+                                    )
+                                    .child(micro_label("Advanced Timing", p.text_dim)),
                             )
-                            .child(
-                                v_flex()
-                                    .w(px(120.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Port"))
-                                    .child(Input::new(&self.set_port_input).small()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("OPENRGB_HOST and OPENRGB_PORT environment variables override these values when set."),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded(theme.radius_tokens().lg)
-                    .bg(theme.secondary.opacity(0.35))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("WALLPAPER SYNC DEFAULTS (TRAY & QUICK SYNC)"),
-                    )
-                    .child(
-                        TabBar::new("settings-wp-mode")
-                            .segmented()
-                            .small()
-                            .selected_index(wp_mode_idx)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.quick_wallpaper_mode = match *ix {
-                                    1 => WallpaperColorMode::Dominant,
-                                    2 => WallpaperColorMode::Palette,
-                                    3 => WallpaperColorMode::Flow,
-                                    _ => WallpaperColorMode::Vibrant,
-                                };
-                                let mut s = this.store.read(cx).settings.clone();
-                                s.wallpaper_mode = this.quick_wallpaper_mode;
-                                save_settings_async(this.store.clone(), s, cx);
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("Vibrant"))
-                            .child(Tab::new().label("Dominant"))
-                            .child(Tab::new().label("Palette"))
-                            .child(Tab::new().label("Color Flow")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .w(px(120.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Brightness (%)"))
-                                    .child(Input::new(&self.set_wp_bright_input).small()),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(130.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Flow ms / color"))
-                                    .child(Input::new(&self.set_flow_speed_input).small()),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(110.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Flow FPS"))
-                                    .child(Input::new(&self.set_flow_fps_input).small()),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded(theme.radius_tokens().lg)
-                    .bg(theme.secondary.opacity(0.35))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("WATCHER POLLING INTERVALS"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .w(px(160.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Process scan (ms)"))
-                                    .child(Input::new(&self.set_proc_poll_input).small()),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(160.))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Wallpaper check (ms)"))
-                                    .child(Input::new(&self.set_wp_poll_input).small()),
+                            .content(
+                                div().pt_2().child(
+                                    card().child(
+                                        h_flex()
+                                            .gap_3()
+                                            .flex_wrap()
+                                            .p_4()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(136.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Flow ms / color"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.set_flow_speed_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .w(px(110.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Flow FPS"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.set_flow_fps_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .w(px(140.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Process scan (ms)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.set_proc_poll_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .w(px(150.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Wallpaper check (ms)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.set_wp_poll_input).small(),
+                                                    ),
+                                            ),
+                                    ),
+                                ),
                             ),
                     ),
             )

@@ -1,4 +1,5 @@
 mod app_view;
+mod palette;
 mod rule_editor;
 mod state;
 
@@ -6,7 +7,7 @@ use std::time::Duration;
 
 use chrono::Local;
 use gpui_kit::{
-    component::{Theme, ThemeMode, TitleBar, WindowExt as _, notification::Notification},
+    component::{TitleBar, WindowExt as _, notification::Notification},
     *,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -28,7 +29,7 @@ pub fn run_app(
     rules: SharedRules,
     settings: AppSettings,
     startup_warning: Option<String>,
-    tray_handle: ksni::Handle<AppTray>,
+    tray_handle: Option<ksni::blocking::Handle<AppTray>>,
     mut tray_rx: UnboundedReceiver<TrayCmd>,
     mut watcher_rx: UnboundedReceiver<WatcherEvent>,
 ) {
@@ -37,12 +38,7 @@ pub fn run_app(
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            let initial_theme = if settings.dark_mode {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            Theme::change(initial_theme, None, cx);
+            palette::apply_theme(settings.dark_mode, None, cx);
 
             let store = cx.new(|_| AppStore::new(rules, settings, tray_handle));
             cx.set_global(GlobalStore(store.clone()));
@@ -50,7 +46,7 @@ pub fn run_app(
             // Keep the system tray menu in sync whenever rules, profiles, or settings update.
             cx.observe(&store, |store, cx| {
                 let visible = !cx.windows().is_empty();
-                store.read(cx).sync_tray(visible);
+                store.read(cx).sync_tray(visible, cx);
             })
             .detach();
 
@@ -73,15 +69,9 @@ pub fn run_app(
             refresh_wallpaper_async(store.clone(), None, false, cx);
 
             if !start_in_tray {
-                open_or_focus_main_window(cx);
-                if let Some(warning) = startup_warning.clone()
-                    && let Some(win) = cx.windows().into_iter().next() {
-                        let _ = win.update(cx, |_, window, cx| {
-                            window.push_notification(Notification::error(warning), cx);
-                        });
-                    }
+                open_or_focus_main_window(startup_warning.clone(), cx);
             }
-            store.read(cx).sync_tray(!cx.windows().is_empty());
+            store.read(cx).sync_tray(!start_in_tray, cx);
 
             // Periodic OpenRGB CLI availability check (every 5 seconds)
             {
@@ -150,8 +140,8 @@ pub fn run_app(
                     while let Some(cmd) = tray_rx.recv().await {
                         cx.update(|cx| match cmd {
                             TrayCmd::Show => {
-                                open_or_focus_main_window(cx);
-                                store_c.read(cx).sync_tray(true);
+                                open_or_focus_main_window(None, cx);
+                                store_c.read(cx).sync_tray(true, cx);
                             }
                             TrayCmd::Hide => {
                                 for win in cx.windows() {
@@ -159,7 +149,7 @@ pub fn run_app(
                                         window.remove_window();
                                     });
                                 }
-                                store_c.read(cx).sync_tray(false);
+                                store_c.read(cx).sync_tray(false, cx);
                             }
                             TrayCmd::EnableAll | TrayCmd::DisableAll => {
                                 let enabled = matches!(cmd, TrayCmd::EnableAll);
@@ -299,7 +289,7 @@ pub fn run_app(
         });
 }
 
-fn open_or_focus_main_window(cx: &mut App) {
+fn open_or_focus_main_window(startup_warning: Option<String>, cx: &mut App) {
     if let Some(existing) = cx.windows().into_iter().next() {
         let _ = existing.update(cx, |_, window, _| {
             window.activate_window();
@@ -308,26 +298,40 @@ fn open_or_focus_main_window(cx: &mut App) {
         return;
     }
 
-    let bounds = Bounds::centered(None, size(px(1080.), px(700.)), cx);
+    let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(860.), px(560.))),
+        window_min_size: Some(size(px(880.), px(560.))),
         app_id: Some("openrgb-ruler".to_string()),
         ..TitleBar::window_options()
     };
 
     let store = AppStore::global(cx);
     let store_on_close = store.clone();
-    if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+    let store_on_open = store.clone();
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("OpenRGB Ruler");
         window.on_window_should_close(cx, move |_, cx| {
-            store_on_close.read(cx).sync_tray(false);
+            store_on_close.read(cx).sync_tray(false, cx);
             true
         });
         cx.new(|cx| AppView::new(store, window, cx))
-    }) {
-        log::error!("Failed to open OpenRGB Ruler window: {err}");
-        return;
-    }
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| match task.await {
+        Ok((win, _)) => {
+            cx.update(|cx| {
+                store_on_open.read(cx).sync_tray(true, cx);
+                if let Some(warning) = startup_warning {
+                    let _ = win.update(cx, |_, window, cx| {
+                        window.push_notification(Notification::error(warning), cx);
+                    });
+                }
+            });
+        }
+        Err(err) => {
+            log::error!("Failed to open OpenRGB Ruler window: {err}");
+        }
+    })
+    .detach();
     cx.activate(true);
 }

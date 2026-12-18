@@ -181,7 +181,7 @@ trait Login1Manager {
         who: &str,
         why: &str,
         mode: &str,
-    ) -> zbus::Result<zbus::zvariant::OwnedFd>;
+    ) -> zbus::Result<zbus::OwnedFd>;
 }
 
 #[zbus::proxy(
@@ -222,10 +222,10 @@ trait PortalSettings {
         &self,
         namespace: &str,
         key: &str,
-        value: zbus::zvariant::Value<'_>,
+        value: zbus::Variant<'_>,
     ) -> zbus::Result<()>;
 
-    fn read(&self, namespace: &str, key: &str) -> zbus::Result<zbus::zvariant::OwnedValue>;
+    fn read(&self, namespace: &str, key: &str) -> zbus::Result<zbus::OwnedVariant>;
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -706,7 +706,7 @@ async fn screensaver_watcher(
 
 async fn resolve_own_session_path(
     manager: &zbus::Proxy<'_>,
-) -> zbus::Result<zbus::zvariant::OwnedObjectPath> {
+) -> zbus::Result<zbus::OwnedObjectPath> {
     let pid = std::process::id();
     if let Ok(path) = manager.call("GetSessionByPID", &(pid,)).await {
         return Ok(path);
@@ -714,14 +714,14 @@ async fn resolve_own_session_path(
 
     if let Ok(session_id) = std::env::var("XDG_SESSION_ID")
         && let Ok(path) = manager
-            .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
+            .call::<_, _, zbus::OwnedObjectPath>("GetSession", &(session_id,))
             .await
         {
             return Ok(path);
         }
 
     #[allow(clippy::type_complexity)]
-    let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
+    let sessions: Vec<(String, u32, String, String, zbus::OwnedObjectPath)> =
         manager.call("ListSessions", &()).await?;
 
     let my_uid = instance::current_uid();
@@ -769,16 +769,16 @@ async fn login1_session_watcher_inner(
     event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
     let manager: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
-        .destination("org.freedesktop.login1")?
-        .path("/org/freedesktop/login1")?
-        .interface("org.freedesktop.login1.Manager")?
+        .destination("org.freedesktop.login1")
+        .path("/org/freedesktop/login1")
+        .interface("org.freedesktop.login1.Manager")
         .build()
         .await?;
 
     let session_path = resolve_own_session_path(&manager).await?;
 
     let session: Login1SessionProxy<'_> = Login1SessionProxy::builder(connection)
-        .path(session_path)?
+        .path(session_path)
         .build()
         .await?;
 
@@ -868,7 +868,7 @@ async fn login1_session_watcher_inner(
 
 async fn acquire_sleep_inhibitor(
     proxy: &Login1ManagerProxy<'_>,
-) -> Option<zbus::zvariant::OwnedFd> {
+) -> Option<zbus::OwnedFd> {
     match proxy
         .inhibit(
             "sleep",
@@ -1026,10 +1026,10 @@ async fn upower_watcher_inner(
 
 // ── DBus: XDG Desktop Portal Settings (Dark / Light theme) ───────────────────
 
-fn parse_color_scheme_value(val: &zbus::zvariant::Value<'_>) -> Option<u32> {
+fn parse_color_scheme_value(val: &zbus::Variant<'_>) -> Option<u32> {
     match val {
-        zbus::zvariant::Value::U32(v) => Some(*v),
-        zbus::zvariant::Value::Value(inner) => parse_color_scheme_value(inner),
+        zbus::Variant::U32(v) => Some(*v),
+        zbus::Variant::Variant(inner) => parse_color_scheme_value(inner),
         _ => None,
     }
 }
@@ -1047,7 +1047,7 @@ async fn theme_watcher(
         .await
         .ok()
         .and_then(|v| {
-            let val: zbus::zvariant::Value<'_> = v.into();
+            let val: zbus::Variant<'_> = v.into();
             parse_color_scheme_value(&val)
         });
 

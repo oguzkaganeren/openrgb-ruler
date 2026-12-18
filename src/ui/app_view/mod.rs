@@ -4,22 +4,19 @@ use std::time::Duration;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode,
-        TitleBar, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+        WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        collapsible::Collapsible,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         separator::Separator,
-        sidebar::{
-            Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-            SidebarMenuItem,
-        },
         switch::Switch,
         tab::{Tab, TabBar},
-        tag::Tag,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -34,6 +31,7 @@ use crate::model::{
     default_flow_fps, default_flow_speed_ms,
 };
 use crate::openrgb;
+use crate::ui::palette::{UiPalette, ambient_color, apply_theme, device_icon, micro_label};
 use crate::ui::rule_editor::RuleEditorView;
 use crate::ui::state::{
     AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast,
@@ -61,28 +59,11 @@ enum RuleFilter {
     Paused,
 }
 
-impl RuleFilter {
-    fn index(self) -> usize {
-        match self {
-            RuleFilter::All => 0,
-            RuleFilter::Active => 1,
-            RuleFilter::Paused => 2,
-        }
-    }
-
-    fn from_index(ix: usize) -> Self {
-        match ix {
-            1 => RuleFilter::Active,
-            2 => RuleFilter::Paused,
-            _ => RuleFilter::All,
-        }
-    }
-}
-
 pub struct AppView {
     store: Entity<AppStore>,
     active_tab: ActiveTab,
     filter: RuleFilter,
+    rules_grid: bool,
     search_input: Entity<InputState>,
     search_query: String,
     autostart_enabled: bool,
@@ -101,13 +82,14 @@ pub struct AppView {
     set_flow_fps_input: Entity<InputState>,
     set_proc_poll_input: Entity<InputState>,
     set_wp_poll_input: Entity<InputState>,
+    settings_advanced_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AppView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search rules by name, trigger, or action...")
+            InputState::new(window, cx).placeholder("Search rules, devices, profiles...")
         });
         let zone_size_input = cx.new(|cx| InputState::new(window, cx).placeholder("16"));
 
@@ -118,6 +100,10 @@ impl AppView {
             |this, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.search_query = state.read(cx).value().to_string();
+                    if !this.search_query.trim().is_empty() && this.active_tab == ActiveTab::Settings
+                    {
+                        this.active_tab = ActiveTab::Rules;
+                    }
                     cx.notify();
                 }
             },
@@ -164,6 +150,7 @@ impl AppView {
             store,
             active_tab: ActiveTab::Rules,
             filter: RuleFilter::All,
+            rules_grid: false,
             search_input,
             search_query: String::new(),
             autostart_enabled: autostart::get_autostart(),
@@ -182,8 +169,56 @@ impl AppView {
             set_flow_fps_input,
             set_proc_poll_input,
             set_wp_poll_input,
+            settings_advanced_open: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(super) fn toggle_autostart(
+        &mut self,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match autostart::set_autostart(checked) {
+            Ok(()) => {
+                self.autostart_enabled = checked;
+                push_toast(
+                    window,
+                    if checked {
+                        "Start on login enabled"
+                    } else {
+                        "Start on login disabled"
+                    },
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.autostart_enabled = autostart::get_autostart();
+                push_toast(window, format!("Autostart error: {e}"), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_wallpaper_now(&self, trigger: &str, window: &mut Window, cx: &mut App) {
+        let s = self.store.read(cx).settings.clone();
+        let mode = self.quick_wallpaper_mode;
+        execute_action_async(
+            self.store.clone(),
+            Some(window.window_handle()),
+            "Wallpaper Sync".to_string(),
+            trigger.to_string(),
+            RgbAction::MatchWallpaper {
+                mode,
+                percent: s.wallpaper_brightness.clamp(1, 100),
+                flow_speed_ms: s.flow_speed_ms,
+                flow_fps: s.flow_fps,
+            },
+            DeviceTarget::All,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -295,9 +330,6 @@ impl AppView {
 
         for dev in &devices {
             let dev_id = dev.id;
-            if dev.zones.len() > 1 {
-                self.expanded_devices.entry(dev_id).or_insert(true);
-            }
 
             let dev_hex_opt = dev
                 .zones
@@ -497,69 +529,105 @@ impl AppView {
         self.pending_picker_tasks.insert((dev_id, zone_id), task);
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let openrgb_ok = self.store.read(cx).openrgb_available;
-        let is_dark = cx.theme().is_dark();
+    pub(super) fn palette(&self, cx: &App) -> UiPalette {
+        UiPalette::for_mode(cx.theme().is_dark())
+    }
 
-        TitleBar::new().child(
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
+        let refreshing = self.store.read(cx).hardware_refreshing;
+        let wp_palette = self.store.read(cx).wallpaper_palette.clone();
+        let amb = ambient_color(wp_palette.as_ref(), p.accent);
+
+        TitleBar::new().h(px(40.)).child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap_4()
                 .pr_2()
                 .child(
                     h_flex()
+                        .w(px(196.))
+                        .flex_shrink_0()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .size(px(16.))
-                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(20.))
+                                .rounded(px(6.))
                                 .bg(linear_gradient(
                                     135.,
-                                    linear_color_stop(rgb(0xef4444), 0.0),
-                                    linear_color_stop(rgb(0x6366f1), 1.0),
-                                )),
+                                    linear_color_stop(p.accent, 0.0),
+                                    linear_color_stop(amb, 1.0),
+                                ))
+                                .child(Icon::new(IconName::Sparkles).size(px(11.)).text_color(rgb(0xffffff))),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(cx.theme().foreground)
+                                .text_color(p.text)
                                 .child("OpenRGB Ruler"),
                         ),
                 )
                 .child(
+                    div().flex_1().flex().justify_center().child(
+                        div().w_full().max_w(px(380.)).child(
+                            Input::new(&self.search_input)
+                                .xsmall()
+                                .cleanable(true)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(px(12.))
+                                        .text_color(p.text_dim),
+                                ),
+                        ),
+                    ),
+                )
+                .child(
                     h_flex()
-                        .gap_2()
+                        .w(px(196.))
+                        .flex_shrink_0()
+                        .justify_end()
+                        .gap_1()
                         .items_center()
-                        .child(if openrgb_ok {
-                            Tag::success().outline().xsmall().child("OpenRGB Ready")
-                        } else {
-                            Tag::danger().outline().xsmall().child("OpenRGB Not Found")
-                        })
+                        .child(
+                            Button::new("title-refresh-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .loading(refreshing)
+                                .tooltip("Refresh hardware")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    refresh_hardware_async(
+                                        this.store.clone(),
+                                        Some(window.window_handle()),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        )
                         .child(
                             Button::new("toggle-theme-btn")
                                 .ghost()
                                 .xsmall()
-                                .icon(if is_dark {
+                                .icon(if p.is_dark {
                                     IconName::Sun
                                 } else {
                                     IconName::Moon
                                 })
-                                .tooltip(if is_dark {
+                                .tooltip(if p.is_dark {
                                     "Switch to Light theme"
                                 } else {
                                     "Switch to Dark theme"
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next_dark = !cx.theme().is_dark();
-                                    let next = if next_dark {
-                                        ThemeMode::Dark
-                                    } else {
-                                        ThemeMode::Light
-                                    };
-                                    Theme::change(next, Some(window), cx);
+                                    apply_theme(next_dark, Some(window), cx);
                                     let mut s = this.store.read(cx).settings.clone();
                                     s.dark_mode = next_dark;
                                     save_settings_async(this.store.clone(), s, cx);
@@ -569,272 +637,401 @@ impl AppView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_nav_item(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: IconName,
+        tab: ActiveTab,
+        count: Option<usize>,
+        p: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.active_tab == tab;
+        h_flex()
+            .id(id)
+            .cursor_pointer()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(px(34.))
+            .pl_1()
+            .pr_2p5()
+            .rounded(px(8.))
+            .bg(if active {
+                p.surface_hover
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(move |s| {
+                if active {
+                    s.bg(p.surface_hover)
+                } else {
+                    s.bg(p.surface.opacity(0.65))
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.active_tab = tab;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(if active {
+                                p.accent
+                            } else {
+                                gpui_kit::transparent_black()
+                            }),
+                    )
+                    .child(Icon::new(icon).size(px(15.)).text_color(if active {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(if active { p.text } else { p.text_muted })
+                            .child(label),
+                    ),
+            )
+            .when_some(count.filter(|&n| n > 0), |this, n| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if active { p.text_muted } else { p.text_dim })
+                        .child(n.to_string()),
+                )
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let p = self.palette(cx);
         let store_snap = self.store.read(cx);
-        let rules = store_snap.all_rules();
-        let total_rules = rules.len();
-        let active_rules = rules.iter().filter(|r| r.enabled).count();
+        let total_rules = store_snap.all_rules().len();
         let device_count = store_snap.devices.len();
         let activity_count = store_snap.activity.len();
-        let openrgb_ok = store_snap.openrgb_available;
-        let last_event = store_snap.last_event_summary.clone();
+        let profiles: Vec<String> = store_snap.profiles.iter().take(5).cloned().collect();
+        let wp_swatch = store_snap
+            .wallpaper_palette
+            .as_ref()
+            .map(|wp| hex_to_hsla(&wp.vibrant))
+            .unwrap_or(p.accent);
 
-        Sidebar::new("app-sidebar")
-            .w(px(248.))
-            .collapsible(SidebarCollapsible::None)
+        v_flex()
+            .w(px(214.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.sidebar_bg)
             .border_r_1()
-            .header(
-                SidebarHeader::new().child(
-                    v_flex()
-                        .w_full()
-                        .gap_3()
-                        .pt_1()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_bold()
-                                        .text_color(theme.foreground)
-                                        .child("RGB Automation"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{active_rules} / {total_rules} rules active")),
-                                ),
-                        )
-                        .child(
-                            Button::new("sidebar-new-rule")
-                                .primary()
-                                .w_full()
-                                .icon(IconName::Plus)
-                                .label("New Rule")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    RuleEditorView::open_in_sheet(
-                                        this.store.clone(),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
+            .border_color(p.border)
+            .px_2p5()
+            .py_3()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(self.render_nav_item(
+                        "nav-rules",
+                        "Rules",
+                        IconName::Zap,
+                        ActiveTab::Rules,
+                        Some(total_rules),
+                        p,
+                        cx,
+                    ))
+                    .child(self.render_nav_item(
+                        "nav-devices",
+                        "Devices",
+                        IconName::Cpu,
+                        ActiveTab::Devices,
+                        Some(device_count),
+                        p,
+                        cx,
+                    ))
+                    .child(self.render_nav_item(
+                        "nav-activity",
+                        "Activity",
+                        IconName::Activity,
+                        ActiveTab::Activity,
+                        Some(activity_count),
+                        p,
+                        cx,
+                    )),
             )
             .child(
-                SidebarGroup::new("WORKSPACE").child(
-                    SidebarMenu::new()
-                        .child(
-                            SidebarMenuItem::new("Automation Rules")
-                                .icon(IconName::Zap)
-                                .active(self.active_tab == ActiveTab::Rules)
-                                .suffix(move |_, _| {
-                                    Tag::secondary().xsmall().child(total_rules.to_string())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = ActiveTab::Rules;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            SidebarMenuItem::new("Devices & Profiles")
-                                .icon(IconName::Cpu)
-                                .active(self.active_tab == ActiveTab::Devices)
-                                .suffix(move |_, _| {
-                                    Tag::secondary().xsmall().child(device_count.to_string())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = ActiveTab::Devices;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            SidebarMenuItem::new("Activity Log")
-                                .icon(IconName::Activity)
-                                .active(self.active_tab == ActiveTab::Activity)
-                                .suffix(move |_, _| {
-                                    Tag::secondary().xsmall().child(activity_count.to_string())
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = ActiveTab::Activity;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            SidebarMenuItem::new("Settings")
-                                .icon(IconName::Settings)
-                                .active(self.active_tab == ActiveTab::Settings)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = ActiveTab::Settings;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
+                v_flex()
+                    .gap_1()
+                    .child(div().px_2p5().pb_0p5().child(micro_label("Quick Actions", p.text_dim)))
+                    .child(
+                        h_flex()
+                            .id("sb-sync-wp")
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_2p5()
+                            .h(px(32.))
+                            .px_2p5()
+                            .rounded(px(8.))
+                            .hover(move |s| s.bg(p.surface.opacity(0.65)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sync_wallpaper_now("Manual Sync", window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(4.))
+                                    .bg(wp_swatch)
+                                    .border_1()
+                                    .border_color(p.border_strong),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(p.text_muted)
+                                    .child("Sync Wallpaper"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("sb-all-off")
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_2p5()
+                            .h(px(32.))
+                            .px_2p5()
+                            .rounded(px(8.))
+                            .hover(move |s| s.bg(p.surface.opacity(0.65)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                execute_action_async(
+                                    this.store.clone(),
+                                    Some(window.window_handle()),
+                                    "Quick Action".to_string(),
+                                    "Manual Turn Off".to_string(),
+                                    RgbAction::TurnOff,
+                                    DeviceTarget::All,
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(IconName::Power).size(px(14.)).text_color(p.text_muted))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(p.text_muted)
+                                    .child("Turn Off All"),
+                            ),
+                    ),
             )
-            .footer(
-                SidebarFooter::new().child(
+            .when(!profiles.is_empty(), |this| {
+                this.child(
                     v_flex()
-                        .w_full()
-                        .gap_3()
-                        .pb_1()
-                        .child(
-                            Button::new("sidebar-sync-wp")
-                                .outline()
-                                .small()
-                                .w_full()
-                                .icon(IconName::Sparkles)
-                                .label("Sync to Wallpaper")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let s = this.store.read(cx).settings.clone();
-                                    let mode = this.quick_wallpaper_mode;
+                        .gap_1()
+                        .child(div().px_2p5().pb_0p5().child(micro_label("Profiles", p.text_dim)))
+                        .children(profiles.into_iter().enumerate().map(|(i, prof)| {
+                            let p_apply = prof.clone();
+                            h_flex()
+                                .id(("sb-prof", i))
+                                .cursor_pointer()
+                                .items_center()
+                                .gap_2p5()
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded(px(8.))
+                                .hover(move |s| s.bg(p.surface.opacity(0.65)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     execute_action_async(
                                         this.store.clone(),
                                         Some(window.window_handle()),
-                                        "Wallpaper Sync".to_string(),
-                                        "Manual Sync".to_string(),
-                                        RgbAction::MatchWallpaper {
-                                            mode,
-                                            percent: s.wallpaper_brightness.clamp(1, 100),
-                                            flow_speed_ms: s.flow_speed_ms,
-                                            flow_fps: s.flow_fps,
+                                        format!("Profile: {p_apply}"),
+                                        "Sidebar Apply".to_string(),
+                                        RgbAction::LoadProfile {
+                                            name: p_apply.clone(),
                                         },
                                         DeviceTarget::All,
                                         cx,
                                     );
-                                })),
-                        )
-                        .child(
-                            Button::new("sidebar-all-off")
-                                .danger()
-                                .outline()
-                                .small()
-                                .w_full()
-                                .icon(IconName::Power)
-                                .label("Turn Off All LEDs")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    execute_action_async(
-                                        this.store.clone(),
-                                        Some(window.window_handle()),
-                                        "Quick Action".to_string(),
-                                        "Manual Turn Off".to_string(),
-                                        RgbAction::TurnOff,
-                                        DeviceTarget::All,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_2p5()
-                                .p_2p5()
-                                .rounded(theme.radius_tokens().lg)
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
+                                }))
                                 .child(
-                                    h_flex()
-                                        .justify_between()
+                                    div()
+                                        .flex()
                                         .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded(px(5.))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(theme.foreground)
-                                                .child("Start on login"),
-                                        )
-                                        .child(
-                                            Switch::new("autostart-switch")
-                                                .small()
-                                                .checked(self.autostart_enabled)
-                                                .on_change(cx.listener(
-                                                    |this, checked: &bool, window, cx| {
-                                                        match autostart::set_autostart(*checked) {
-                                                            Ok(()) => {
-                                                                this.autostart_enabled = *checked;
-                                                                push_toast(
-                                                                    window,
-                                                                    if *checked {
-                                                                        "Start on login enabled"
-                                                                    } else {
-                                                                        "Start on login disabled"
-                                                                    },
-                                                                    false,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            Err(e) => {
-                                                                this.autostart_enabled =
-                                                                    autostart::get_autostart();
-                                                                push_toast(
-                                                                    window,
-                                                                    format!("Autostart error: {e}"),
-                                                                    true,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                            Icon::new(IconName::Layers)
+                                                .size(px(10.))
+                                                .text_color(p.text_muted),
                                         ),
                                 )
-                                .child(Separator::horizontal())
                                 .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().size(px(8.)).rounded_full().bg(if openrgb_ok {
-                                            theme.success
-                                        } else {
-                                            theme.danger
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .flex_1()
-                                                .text_color(theme.muted_foreground)
-                                                .child(last_event),
-                                        ),
-                                ),
-                        ),
-                ),
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(p.text_muted)
+                                        .child(prof),
+                                )
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                v_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(self.render_nav_item(
+                        "nav-settings",
+                        "Settings",
+                        IconName::Settings,
+                        ActiveTab::Settings,
+                        None,
+                        p,
+                        cx,
+                    )),
             )
     }
 
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
+        let snap = self.store.read(cx);
+        let rules = snap.all_rules();
+        let active_rules = rules.iter().filter(|r| r.enabled).count();
+        let total_rules = rules.len();
+        let dev_count = snap.devices.len();
+        let total_leds: u32 = snap.devices.iter().map(|d| d.total_leds()).sum();
+        let openrgb_ok = snap.openrgb_available;
+        let last_event = snap.last_event_summary.clone();
+        let flow_active = openrgb::is_color_flow_active();
+
+        h_flex()
+            .h(px(26.))
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .gap_4()
+            .bg(p.status_bar_bg)
+            .border_t_1()
+            .border_color(p.border)
+            .text_size(px(11.))
+            .text_color(p.text_dim)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(6.)).rounded_full().bg(if openrgb_ok {
+                                p.success
+                            } else {
+                                p.danger
+                            }))
+                            .child(
+                                div()
+                                    .text_color(p.text_muted)
+                                    .child(if openrgb_ok {
+                                        "OpenRGB Ready"
+                                    } else {
+                                        "OpenRGB Offline"
+                                    }),
+                            ),
+                    )
+                    .child(format!("{active_rules}/{total_rules} rules"))
+                    .child(format!("{dev_count} devices"))
+                    .when(total_leds > 0, |this| this.child(format!("{total_leds} LEDs"))),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .when(flow_active, |this| {
+                        this.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .text_color(p.accent)
+                                .child(div().size(px(5.)).rounded_full().bg(p.accent))
+                                .child("Flowing"),
+                        )
+                    })
+                    .child(div().truncate().max_w(px(280.)).child(last_event))
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            )
+    }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_device_pickers(window, cx);
-        let theme = cx.theme().clone();
+        let p = self.palette(cx);
+        let wp_palette = self.store.read(cx).wallpaper_palette.clone();
+        let amb = ambient_color(wp_palette.as_ref(), p.accent);
+        let wash_alpha = if p.is_dark { 0.13 } else { 0.065 };
+
         v_flex()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(p.canvas_bg)
+            .text_color(p.text)
             .child(self.render_title_bar(cx))
-            .child(
-                div().w_full().h(px(2.)).bg(linear_gradient(
-                    90.,
-                    linear_color_stop(rgb(0xef4444), 0.0),
-                    linear_color_stop(rgb(0x6366f1), 1.0),
-                )),
-            )
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(self.render_sidebar(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(match self.active_tab {
-                        ActiveTab::Rules => self.render_rules_tab(cx).into_any_element(),
-                        ActiveTab::Devices => self.render_devices_tab(cx).into_any_element(),
-                        ActiveTab::Activity => self.render_activity_tab(cx).into_any_element(),
-                        ActiveTab::Settings => self.render_settings_tab(cx).into_any_element(),
-                    })),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(p.canvas_bg)
+                            .overflow_hidden()
+                            .child(
+                                // Kopuz-style subtle atmospheric ambient wash tinted by active wallpaper
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(220.))
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(amb.opacity(wash_alpha), 0.0),
+                                        linear_color_stop(amb.opacity(0.0), 1.0),
+                                    )),
+                            )
+                            .child(div().relative().size_full().child(match self.active_tab {
+                                ActiveTab::Rules => self.render_rules_tab(cx).into_any_element(),
+                                ActiveTab::Devices => {
+                                    self.render_devices_tab(cx).into_any_element()
+                                }
+                                ActiveTab::Activity => {
+                                    self.render_activity_tab(cx).into_any_element()
+                                }
+                                ActiveTab::Settings => {
+                                    self.render_settings_tab(cx).into_any_element()
+                                }
+                            })),
+                    ),
             )
+            .child(self.render_status_bar(cx))
     }
 }

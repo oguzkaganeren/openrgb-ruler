@@ -18,18 +18,13 @@ impl RuleEditorView {
         let scaled_hex = format_rgb_hex(sr, sg, sb);
 
         v_flex()
-            .gap_3()
-            .p_3p5()
-            .rounded(theme.radius_tokens().lg)
-            .bg(theme.secondary.opacity(0.32))
-            .border_1()
-            .border_color(theme.border)
+            .gap_2p5()
             .child(
                 div()
                     .text_xs()
-                    .font_semibold()
+                    .font_medium()
                     .text_color(theme.muted_foreground)
-                    .child("RGB ACTION"),
+                    .child("Action"),
             )
             .child(h_flex().flex_wrap().gap_1().children(
                 ACTION_TYPES.iter().map(|&(idx, label)| {
@@ -94,12 +89,6 @@ impl RuleEditorView {
                                             ColorPicker::new(&self.color_picker)
                                                 .small()
                                                 .label(format!("#{}", self.color_hex)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Palette & HSLA picker"),
                                         ),
                                 )
                                 .child(

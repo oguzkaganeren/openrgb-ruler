@@ -6,11 +6,14 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
 
 ## Screenshots
 
-### Automation Rules
-![Automation Rules](screens/automation-rules.png)
+### Rules
+![Rules](screens/automation-rules.png)
 
-### Devices & Profiles (Per-Zone RGB Control)
-![Devices & Profiles](screens/devices-profiles.png)
+### Devices & Wallpaper Sync
+![Devices & Wallpaper Sync](screens/devices-profiles.png)
+
+### Settings
+![Settings](screens/settings.png)
 
 ## Features
 

@@ -8,12 +8,7 @@ impl RuleEditorView {
         let refreshing = store_snap.hardware_refreshing;
 
         v_flex()
-            .gap_3()
-            .p_3p5()
-            .rounded(theme.radius_tokens().lg)
-            .bg(theme.secondary.opacity(0.32))
-            .border_1()
-            .border_color(theme.border)
+            .gap_2p5()
             .child(
                 h_flex()
                     .justify_between()
@@ -21,9 +16,9 @@ impl RuleEditorView {
                     .child(
                         div()
                             .text_xs()
-                            .font_semibold()
+                            .font_medium()
                             .text_color(theme.muted_foreground)
-                            .child("TARGET DEVICES & ZONES"),
+                            .child("Target devices"),
                     )
                     .when(self.specific_devices, |this| {
                         this.child(

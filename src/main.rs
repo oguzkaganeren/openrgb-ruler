@@ -19,6 +19,7 @@ use app_state::new_shared_rules;
 use config::AppSettings;
 use instance::InstanceAcquire;
 use model::{DeviceTarget, RgbAction, normalize_hex};
+use ksni::blocking::TrayMethods as _;
 use tokio::sync::mpsc;
 use tray::{AppTray, TrayCmd};
 
@@ -266,10 +267,17 @@ fn main() -> ExitCode {
         guard.spawn_listener(tray_tx.clone());
     }
 
-    // ksni runs the system tray on its own D-Bus thread
-    let tray_service = ksni::TrayService::new(AppTray::new(tray_tx.clone(), !start_in_tray));
-    let tray_handle = tray_service.handle();
-    tray_service.spawn();
+    // ksni runs the system tray on its own background D-Bus thread
+    let tray_handle = match AppTray::new(tray_tx.clone(), !start_in_tray)
+        .assume_sni_available(true)
+        .spawn()
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            log::warn!("System tray unavailable: {err}");
+            None
+        }
+    };
 
     // Background Tokio runtime runs all DBus, process, idle, schedule, and signal handlers
     let rules_for_watchers = rules.clone();
