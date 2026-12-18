@@ -55,6 +55,7 @@ const TRIGGER_APP_TIME: &[(usize, &str)] = &[
     (8, "Time of Day"),
     (2, "Process Start"),
     (3, "Process Stop"),
+    (20, "Active Window"),
     (9, "Wallpaper"),
 ];
 
@@ -876,6 +877,18 @@ impl RuleEditorView {
             17 => Trigger::MediaPaused,
             18 => Trigger::CameraActive,
             19 => Trigger::CameraInactive,
+            20 => {
+                let pattern = self.process_input.read(cx).value().trim().to_string();
+                if pattern.is_empty() {
+                    self.error_message = Some("Enter a window class or title pattern.".into());
+                    cx.notify();
+                    return;
+                }
+                Trigger::ActiveWindowMatch {
+                    pattern,
+                    match_mode: self.process_match_mode,
+                }
+            }
             _ => return,
         };
 

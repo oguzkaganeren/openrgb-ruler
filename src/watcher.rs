@@ -296,6 +296,7 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
     tokio::spawn(temperature_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(media_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(camera_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(active_window_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(reconcile_on_startup(rules, event_tx));
 }
 
@@ -795,6 +796,16 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::MediaPaused, Trigger::MediaPaused) => true,
         (Trigger::CameraActive, Trigger::CameraActive) => true,
         (Trigger::CameraInactive, Trigger::CameraInactive) => true,
+        (
+            Trigger::ActiveWindowMatch {
+                pattern: p1,
+                match_mode: m1,
+            },
+            Trigger::ActiveWindowMatch {
+                pattern: p2,
+                match_mode: m2,
+            },
+        ) => p1 == p2 && m1 == m2,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
             Trigger::ProcessStart {
@@ -1783,6 +1794,151 @@ async fn media_watcher(
     }
 }
 
+fn parse_hyprland_active_window(json: &str) -> Option<(String, String)> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let class = val
+        .get("class")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if class.is_empty() && title.is_empty() {
+        None
+    } else {
+        Some((class, title))
+    }
+}
+
+fn find_sway_focused(node: &serde_json::Value) -> Option<(String, String)> {
+    if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
+        let app_id = node
+            .get("app_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                node.get("window_properties")
+                    .and_then(|wp| wp.get("class"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or_default()
+            .to_string();
+        let name = node
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !app_id.is_empty() || !name.is_empty() {
+            return Some((app_id, name));
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(found) = find_sway_focused(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_sway_focused_window(json: &str) -> Option<(String, String)> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    find_sway_focused(&root)
+}
+
+fn query_active_window() -> Option<(String, String)> {
+    if crate::util::has_binary("hyprctl")
+        && let Ok(out) = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+        && let Some(win) = parse_hyprland_active_window(&text)
+    {
+        return Some(win);
+    }
+    if crate::util::has_binary("swaymsg")
+        && let Ok(out) = std::process::Command::new("swaymsg")
+            .args(["-t", "get_tree"])
+            .output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+        && let Some(win) = parse_sway_focused_window(&text)
+    {
+        return Some(win);
+    }
+    None
+}
+
+async fn active_window_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_millis(1500));
+    let mut last_matched: HashSet<(String, u8)> = HashSet::new();
+
+    loop {
+        interval.tick().await;
+        let targets: Vec<(String, ProcessMatchMode)> = {
+            let guard = rules.read().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for r in guard.iter().filter(|r| r.enabled) {
+                for t in &r.triggers {
+                    if let Trigger::ActiveWindowMatch {
+                        pattern,
+                        match_mode,
+                    } = t
+                    {
+                        let pair = (pattern.clone(), *match_mode);
+                        if !out.contains(&pair) {
+                            out.push(pair);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            last_matched.clear();
+            continue;
+        }
+        let Some((class, title)) = tokio::task::spawn_blocking(query_active_window)
+            .await
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+
+        let mut now_matched = HashSet::new();
+        for (pattern, match_mode) in targets {
+            let hit = matches_process_name(&class, &pattern, match_mode)
+                || matches_process_name(&title, &pattern, match_mode);
+            let key = (pattern.clone(), match_mode.index() as u8);
+            if hit {
+                now_matched.insert(key.clone());
+                if !last_matched.contains(&key) {
+                    evaluate_trigger(
+                        &Trigger::ActiveWindowMatch {
+                            pattern,
+                            match_mode,
+                        },
+                        &rules,
+                        &event_tx,
+                    )
+                    .await;
+                }
+            }
+        }
+        last_matched = now_matched;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2018,5 +2174,21 @@ mod tests {
         assert!(matches!(sim[2].outcome, SimulationOutcome::OnCooldown(_)));
         assert_eq!(sim[3].outcome, SimulationOutcome::WouldFire);
         assert_eq!(sim[4].outcome, SimulationOutcome::StoppedBy("winner".into()));
+    }
+
+    #[test]
+    fn parses_hyprland_and_sway_active_window_json() {
+        let hypr = r#"{"class": "kitty", "title": "nvim main.rs"}"#;
+        assert_eq!(
+            parse_hyprland_active_window(hypr),
+            Some(("kitty".into(), "nvim main.rs".into()))
+        );
+        assert_eq!(parse_hyprland_active_window("{}"), None);
+
+        let sway = r#"{"nodes":[{"focused":false,"nodes":[{"focused":true,"app_id":"firefox","name":"GitHub"}]}]}"#;
+        assert_eq!(
+            parse_sway_focused_window(sway),
+            Some(("firefox".into(), "GitHub".into()))
+        );
     }
 }

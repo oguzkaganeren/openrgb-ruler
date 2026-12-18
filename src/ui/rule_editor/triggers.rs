@@ -117,7 +117,9 @@ impl RuleEditorView {
                 },
             )))
             .when(
-                self.selected_trigger_type == 2 || self.selected_trigger_type == 3,
+                self.selected_trigger_type == 2
+                    || self.selected_trigger_type == 3
+                    || self.selected_trigger_type == 20,
                 |this| {
                     this.child(
                         v_flex()

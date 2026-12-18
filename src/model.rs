@@ -420,6 +420,12 @@ pub enum Trigger {
     CameraActive,
     /// Fired when all `/dev/video*` capture devices are closed.
     CameraInactive,
+    /// Fired when the focused window class or title matches `pattern` (Hyprland / Sway).
+    ActiveWindowMatch {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "is_default_match_mode")]
+        match_mode: ProcessMatchMode,
+    },
 }
 
 impl Trigger {
@@ -484,6 +490,16 @@ impl Trigger {
             Trigger::MediaPaused => "Media Paused / Stopped".to_string(),
             Trigger::CameraActive => "Camera Active (On Air)".to_string(),
             Trigger::CameraInactive => "Camera Inactive".to_string(),
+            Trigger::ActiveWindowMatch {
+                pattern,
+                match_mode,
+            } => {
+                if *match_mode == ProcessMatchMode::Exact {
+                    format!("Active Window: {pattern}")
+                } else {
+                    format!("Active Window: {pattern} ({})", match_mode.label())
+                }
+            }
         }
     }
 }
