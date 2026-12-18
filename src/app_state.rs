@@ -1,10 +1,76 @@
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::config;
 use crate::model::Rule;
 
 pub type SharedRules = Arc<RwLock<Vec<Rule>>>;
+
+const MAX_HISTORY: usize = 30;
+
+#[derive(Default)]
+struct HistoryStacks {
+    undo: Vec<Vec<Rule>>,
+    redo: Vec<Vec<Rule>>,
+}
+
+static HISTORY: OnceLock<Mutex<HistoryStacks>> = OnceLock::new();
+
+fn history() -> &'static Mutex<HistoryStacks> {
+    HISTORY.get_or_init(|| Mutex::new(HistoryStacks::default()))
+}
+
+fn push_undo_snapshot(snapshot: Vec<Rule>) {
+    if let Ok(mut h) = history().lock() {
+        h.undo.push(snapshot);
+        if h.undo.len() > MAX_HISTORY {
+            h.undo.remove(0);
+        }
+        h.redo.clear();
+    }
+}
+
+pub fn can_undo() -> bool {
+    history().lock().is_ok_and(|h| !h.undo.is_empty())
+}
+
+pub fn can_redo() -> bool {
+    history().lock().is_ok_and(|h| !h.redo.is_empty())
+}
+
+pub fn undo_rules(state: &SharedRules) -> Result<bool, String> {
+    let prev = {
+        let mut h = history().lock().map_err(|_| "History lock poisoned")?;
+        h.undo.pop()
+    };
+    let Some(target) = prev else {
+        return Ok(false);
+    };
+    let mut rules = write_lock(state);
+    config::save_rules(&target)?;
+    let current = std::mem::replace(&mut *rules, target);
+    if let Ok(mut h) = history().lock() {
+        h.redo.push(current);
+    }
+    Ok(true)
+}
+
+pub fn redo_rules(state: &SharedRules) -> Result<bool, String> {
+    let next_opt = {
+        let mut h = history().lock().map_err(|_| "History lock poisoned")?;
+        h.redo.pop()
+    };
+    let Some(target) = next_opt else {
+        return Ok(false);
+    };
+    let mut rules = write_lock(state);
+    config::save_rules(&target)?;
+    let current = std::mem::replace(&mut *rules, target);
+    if let Ok(mut h) = history().lock() {
+        h.undo.push(current);
+    }
+    Ok(true)
+}
 
 fn read_lock(state: &SharedRules) -> RwLockReadGuard<'_, Vec<Rule>> {
     state.read().unwrap_or_else(|e| e.into_inner())
@@ -25,6 +91,7 @@ where
     let (result, changed) = mutate(&mut next);
     if changed {
         config::save_rules(&next)?;
+        push_undo_snapshot(rules.clone());
         *rules = next;
     }
     Ok(result)
@@ -155,6 +222,7 @@ pub fn import_rules_json(state: &SharedRules, json: &str, replace: bool) -> Resu
     let count = merge_imported_rules(&mut next, json, replace)?;
     if count > 0 || replace {
         config::save_rules(&next)?;
+        push_undo_snapshot(rules.clone());
         *rules = next;
     }
     Ok(count)

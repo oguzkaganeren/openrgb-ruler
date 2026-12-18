@@ -408,11 +408,62 @@ impl AppView {
                                     .dropdown_menu_with_anchor(
                                         Anchor::TopRight,
                                         move |menu, _, _| {
+                                            let s_undo = store_for_menu.clone();
+                                            let s_redo = store_for_menu.clone();
                                             let s_enable = store_for_menu.clone();
                                             let s_pause = store_for_menu.clone();
                                             let s_import = store_for_menu.clone();
                                             let s_export = store_for_menu.clone();
                                             menu.item(
+                                                PopupMenuItem::new("Undo")
+                                                    .icon(IconName::Undo2)
+                                                    .disabled(!app_state::can_undo())
+                                                    .on_click(move |_, window, cx| {
+                                                        let handle = s_undo.read(cx).rules.clone();
+                                                        match app_state::undo_rules(&handle) {
+                                                            Ok(true) => {
+                                                                s_undo
+                                                                    .update(cx, |_, cx| cx.notify());
+                                                                push_toast(
+                                                                    window,
+                                                                    "Undid last rule change",
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            Ok(false) => {}
+                                                            Err(e) => {
+                                                                push_toast(window, e, true, cx)
+                                                            }
+                                                        }
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Redo")
+                                                    .icon(IconName::Redo2)
+                                                    .disabled(!app_state::can_redo())
+                                                    .on_click(move |_, window, cx| {
+                                                        let handle = s_redo.read(cx).rules.clone();
+                                                        match app_state::redo_rules(&handle) {
+                                                            Ok(true) => {
+                                                                s_redo
+                                                                    .update(cx, |_, cx| cx.notify());
+                                                                push_toast(
+                                                                    window,
+                                                                    "Redid rule change",
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            Ok(false) => {}
+                                                            Err(e) => {
+                                                                push_toast(window, e, true, cx)
+                                                            }
+                                                        }
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
                                                 PopupMenuItem::new("Enable All")
                                                     .icon(IconName::Play)
                                                     .disabled(!has_rules)
