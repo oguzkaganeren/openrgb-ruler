@@ -2,7 +2,7 @@
 
 All notable changes to **OpenRGB Ruler** are documented in this file.
 
-## [Unreleased]
+## [3.2.0] - 2026-12-18
 
 ### Added
 - **Rule Templates** (`src/templates.rs`): One-click presets in the Rules tab (`Lock Screen Off`, `Idle Dim (5m)`, `Night Warmth (22:00)`, `Battery Low Alert`, `Wallpaper Flow`, `Dark Theme Calm`).
