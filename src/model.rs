@@ -165,8 +165,10 @@ impl ZoneTarget {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
+#[derive(Default)]
 pub enum DeviceTarget {
     /// Apply action to all connected devices.
+    #[default]
     All,
     /// Apply action only to the listed device indices and/or specific device zones.
     Specific {
@@ -180,11 +182,6 @@ pub enum DeviceTarget {
     },
 }
 
-impl Default for DeviceTarget {
-    fn default() -> Self {
-        DeviceTarget::All
-    }
-}
 
 impl DeviceTarget {
     pub fn summary(&self, known_devices: &[RgbDevice]) -> String {
@@ -334,11 +331,10 @@ struct RuleRaw {
 impl From<RuleRaw> for Rule {
     fn from(raw: RuleRaw) -> Self {
         let mut triggers = raw.triggers;
-        if triggers.is_empty() {
-            if let Some(t) = raw.trigger {
+        if triggers.is_empty()
+            && let Some(t) = raw.trigger {
                 triggers.push(t);
             }
-        }
         Rule {
             id: raw.id,
             name: raw.name,

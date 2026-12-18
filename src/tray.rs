@@ -14,7 +14,7 @@ fn decode_argb32_icon(png_bytes: &[u8]) -> Option<ksni::Icon> {
     let (width, height) = rgba.dimensions();
     let raw = rgba.into_raw();
     let mut data = Vec::with_capacity(raw.len());
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         // StatusNotifierItem expects ARGB32 in network (big-endian) byte order.
         data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
     }

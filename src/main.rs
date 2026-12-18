@@ -6,6 +6,7 @@ mod model;
 mod openrgb;
 mod tray;
 mod ui;
+mod util;
 mod wallpaper;
 mod watcher;
 
@@ -48,7 +49,7 @@ fn spawn_signal_handler(tray_tx: mpsc::UnboundedSender<TrayCmd>) {
             _ = wait_term => "SIGTERM",
             _ = wait_int => "SIGINT",
         };
-        eprintln!("[signal] Received {sig_name}, shutting down...");
+        log::info!("[signal] Received {sig_name}, shutting down...");
 
         let _ = tokio::task::spawn_blocking(openrgb::shutdown).await;
         let _ = tray_tx.send(TrayCmd::Quit);
@@ -228,6 +229,7 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    util::init_logging();
     let settings = config::load_settings();
     openrgb::configure_endpoint(settings.openrgb_host.clone(), settings.openrgb_port);
     watcher::configure_poll_intervals(settings.process_poll_ms, settings.wallpaper_poll_ms);
@@ -251,7 +253,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(err) => {
-            eprintln!("[instance] Warning: {err}");
+            log::warn!("Instance lock warning: {err}");
             None
         }
     };

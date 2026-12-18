@@ -98,7 +98,7 @@ impl InstanceGuard {
                                     });
                                 }
                             } else {
-                                eprintln!("[ipc] Ignoring unknown command: {other}");
+                                log::warn!("Ignoring unknown IPC command: {other}");
                             }
                         }
                     }
@@ -196,8 +196,8 @@ fn acquire_or_notify_in_dir(
                     Some(l)
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[ipc] Failed to bind instance socket {}: {e}",
+                    log::warn!(
+                        "Failed to bind instance socket {}: {e}",
                         sock_path.display()
                     );
                     None
@@ -288,12 +288,11 @@ mod tests {
         // Wait briefly for the listener thread to forward TrayCmd::Show
         let mut received_show = false;
         for _ in 0..40 {
-            if let Ok(cmd) = rx.try_recv() {
-                if matches!(cmd, TrayCmd::Show) {
+            if let Ok(cmd) = rx.try_recv()
+                && matches!(cmd, TrayCmd::Show) {
                     received_show = true;
                     break;
                 }
-            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(received_show, "expected TrayCmd::Show from IPC listener");

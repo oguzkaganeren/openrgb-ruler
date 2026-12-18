@@ -4951,6 +4951,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "ksni",
+ "log",
  "serde",
  "serde_json",
  "tokio",

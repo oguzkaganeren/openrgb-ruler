@@ -74,13 +74,12 @@ pub fn run_app(
 
             if !start_in_tray {
                 open_or_focus_main_window(cx);
-                if let Some(warning) = startup_warning.clone() {
-                    if let Some(win) = cx.windows().into_iter().next() {
+                if let Some(warning) = startup_warning.clone()
+                    && let Some(win) = cx.windows().into_iter().next() {
                         let _ = win.update(cx, |_, window, cx| {
                             window.push_notification(Notification::error(warning), cx);
                         });
                     }
-                }
             }
             store.read(cx).sync_tray(!cx.windows().is_empty());
 
@@ -193,7 +192,7 @@ pub fn run_app(
                                                 }
                                             }
                                             Err(err) => {
-                                                eprintln!("[tray] Failed to update rules: {err}");
+                                                log::error!("Failed to update rules from tray: {err}");
                                                 if let Some(win) = active_win {
                                                     let _ = win.update(cx, |_, window, cx| {
                                                         window.push_notification(
@@ -255,7 +254,7 @@ pub fn run_app(
                                         cx,
                                     );
                                 } else {
-                                    eprintln!("[ipc] Rule not found: {query}");
+                                    log::warn!("IPC rule not found: {query}");
                                 }
                             }
                             TrayCmd::LoadProfile(name) => {
@@ -327,7 +326,7 @@ fn open_or_focus_main_window(cx: &mut App) {
         });
         cx.new(|cx| AppView::new(store, window, cx))
     }) {
-        eprintln!("Failed to open OpenRGB Ruler window: {err}");
+        log::error!("Failed to open OpenRGB Ruler window: {err}");
         return;
     }
     cx.activate(true);

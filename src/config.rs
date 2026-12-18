@@ -206,7 +206,7 @@ pub fn load_rules_or_backup_from(path: &Path) -> (Vec<Rule>, Option<String>) {
                 ),
                 None => format!("{err}. Starting with an empty rules list."),
             };
-            eprintln!("[config] {warning}");
+            log::warn!("{warning}");
             (Vec::new(), Some(warning))
         }
     }

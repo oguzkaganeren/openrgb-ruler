@@ -83,6 +83,9 @@ Optional environment variables:
 | `OPENRGB_HOST` | `127.0.0.1` | OpenRGB SDK server hostname/IP |
 | `OPENRGB_PORT` | `6742` | OpenRGB SDK server port |
 | `OPENRGB_WALLPAPER` | *(auto)* | Override wallpaper source (image path, package dir, or `#RRGGBB` hex) |
+| `RUST_LOG` | `info` (app) / `warn` (deps) | Adjust stderr log verbosity (e.g. `RUST_LOG=debug` or `openrgb_ruler::watcher=debug`) |
+
+Application preferences (theme, OpenRGB endpoint, wallpaper sync defaults, and polling intervals) are saved to `~/.config/openrgb-ruler/settings.json` and editable in the **Settings** tab.
 
 ## Stack
 

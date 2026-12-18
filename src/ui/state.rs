@@ -167,12 +167,11 @@ impl AppStore {
                     };
                     if let Some(dev) = self.devices.iter_mut().find(|d| d.id == a.device_id) {
                         for z in &mut dev.zones {
-                            if a.zone_id.is_none() || a.zone_id == Some(z.id) {
-                                if z.leds_count > 0 || z.current_hex.is_some() {
+                            if (a.zone_id.is_none() || a.zone_id == Some(z.id))
+                                && (z.leds_count > 0 || z.current_hex.is_some()) {
                                     z.current_hex = hex_opt.clone();
                                     changed = true;
                                 }
-                            }
                         }
                     }
                 }
@@ -337,7 +336,7 @@ pub fn save_settings_async(store: Entity<AppStore>, next: AppSettings, cx: &mut 
             .spawn(async move {
                 openrgb::configure_endpoint(host, port);
                 if let Err(e) = config::save_settings(&next) {
-                    eprintln!("[settings] Failed to save settings.json: {e}");
+                    log::error!("Failed to save settings.json: {e}");
                 }
             })
             .await;
@@ -375,8 +374,8 @@ pub fn refresh_hardware_async(
                 cx.notify();
             });
 
-            if notify_toast {
-                if let Some(win) = window {
+            if notify_toast
+                && let Some(win) = window {
                     let _ = win.update(cx, |_, window, cx| {
                         if let Some(e) = err {
                             window.push_notification(Notification::error(e), cx);
@@ -390,7 +389,6 @@ pub fn refresh_hardware_async(
                         }
                     });
                 }
-            }
         });
     })
     .detach();
@@ -438,14 +436,13 @@ pub fn refresh_wallpaper_async(
                 cx.notify();
             });
 
-            if notify_toast {
-                if let Some(win) = window {
+            if notify_toast
+                && let Some(win) = window {
                     let _ = win.update(cx, |_, window, cx| match toast_info {
                         Ok(msg) => window.push_notification(Notification::success(msg), cx),
                         Err(e) => window.push_notification(Notification::error(e), cx),
                     });
                 }
-            }
         });
     })
     .detach();

@@ -69,14 +69,14 @@ where
         }
         match outcome {
             Ok(()) => {
-                eprintln!(
-                    "[watcher] {name} stream ended; reconnecting in {}s",
+                log::warn!(
+                    "{name} stream ended; reconnecting in {}s",
                     backoff.as_secs()
                 );
             }
             Err(e) => {
-                eprintln!(
-                    "[watcher] {name} DBus error: {e}; retrying in {}s",
+                log::warn!(
+                    "{name} DBus error: {e}; retrying in {}s",
                     backoff.as_secs()
                 );
             }
@@ -116,11 +116,10 @@ fn is_duplicate_trigger(event: &Trigger, now: Instant) -> bool {
         return false;
     };
     let key = event.label();
-    if let Some(&last) = guard.get(&key) {
-        if now.saturating_duration_since(last) < TRIGGER_DEDUP_WINDOW {
+    if let Some(&last) = guard.get(&key)
+        && now.saturating_duration_since(last) < TRIGGER_DEDUP_WINDOW {
             return true;
         }
-    }
     guard.insert(key, now);
     false
 }
@@ -361,14 +360,12 @@ fn select_matching_rules(
         if !conditions_hold(&r.conditions, now_min, is_locked, running_procs) {
             continue;
         }
-        if r.cooldown_secs > 0 {
-            if let Some(&prev) = last_fired.get(&r.id) {
-                if now_instant.saturating_duration_since(prev) < Duration::from_secs(r.cooldown_secs)
+        if r.cooldown_secs > 0
+            && let Some(&prev) = last_fired.get(&r.id)
+                && now_instant.saturating_duration_since(prev) < Duration::from_secs(r.cooldown_secs)
                 {
                     continue;
                 }
-            }
-        }
         selected.push(MatchedRule {
             id: r.id.clone(),
             name: r.name.clone(),
@@ -405,12 +402,12 @@ async fn run_matched_rule(
     let error = match res {
         Ok(Ok(())) => None,
         Ok(Err(e)) => {
-            eprintln!("[watcher] openrgb action failed: {e}");
+            log::error!("OpenRGB action failed: {e}");
             Some(e)
         }
         Err(e) => {
             let msg = format!("OpenRGB worker panicked: {e}");
-            eprintln!("[watcher] {msg}");
+            log::error!("{msg}");
             Some(msg)
         }
     };
@@ -715,14 +712,13 @@ async fn resolve_own_session_path(
         return Ok(path);
     }
 
-    if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-        if let Ok(path) = manager
+    if let Ok(session_id) = std::env::var("XDG_SESSION_ID")
+        && let Ok(path) = manager
             .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
             .await
         {
             return Ok(path);
         }
-    }
 
     #[allow(clippy::type_complexity)]
     let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
@@ -741,11 +737,10 @@ async fn resolve_own_session_path(
             "org.freedesktop.login1.Session",
         )
         .await?;
-        if let Ok(active) = props.get_property::<bool>("Active").await {
-            if active {
+        if let Ok(active) = props.get_property::<bool>("Active").await
+            && active {
                 return Ok(path.clone());
             }
-        }
     }
 
     sessions
@@ -885,7 +880,7 @@ async fn acquire_sleep_inhibitor(
     {
         Ok(fd) => Some(fd),
         Err(e) => {
-            eprintln!("[watcher] Could not acquire sleep delay inhibitor: {e}");
+            log::warn!("Could not acquire sleep delay inhibitor: {e}");
             None
         }
     }
@@ -925,7 +920,10 @@ async fn sleep_watcher_inner(
             .await
             .is_err()
             {
-                eprintln!("[watcher] Suspend action timed out after {}s", SUSPEND_ACTION_TIMEOUT.as_secs());
+                log::warn!(
+                    "Suspend action timed out after {}s",
+                    SUSPEND_ACTION_TIMEOUT.as_secs()
+                );
             }
             drop(inhibitor.take());
         } else {
@@ -1087,10 +1085,8 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSende
         let wait_ms = PROCESS_POLL_MS.load(Ordering::Relaxed).clamp(250, 10_000);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
-        let (watched_start, watched_stop): (
-            Vec<(String, ProcessMatchMode)>,
-            Vec<(String, ProcessMatchMode)>,
-        ) = {
+        type WatchedPattern = (String, ProcessMatchMode);
+        let (watched_start, watched_stop): (Vec<WatchedPattern>, Vec<WatchedPattern>) = {
             let Ok(guard) = rules.read() else { continue };
             let mut starts = Vec::new();
             let mut stops = Vec::new();
