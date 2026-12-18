@@ -12,12 +12,10 @@ use gpui_kit::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app_state::{self, SharedRules};
-use crate::model::{
-    DeviceTarget, RgbAction, WallpaperColorMode, default_flow_fps, default_flow_speed_ms,
-    normalize_hex,
-};
+use crate::config::AppSettings;
+use crate::model::{DeviceTarget, RgbAction, normalize_hex};
 use crate::openrgb;
-use crate::tray::TrayCmd;
+use crate::tray::{AppTray, TrayCmd};
 use crate::watcher::WatcherEvent;
 
 use app_view::AppView;
@@ -28,7 +26,9 @@ use state::{
 pub fn run_app(
     start_in_tray: bool,
     rules: SharedRules,
+    settings: AppSettings,
     startup_warning: Option<String>,
+    tray_handle: ksni::Handle<AppTray>,
     mut tray_rx: UnboundedReceiver<TrayCmd>,
     mut watcher_rx: UnboundedReceiver<WatcherEvent>,
 ) {
@@ -37,10 +37,22 @@ pub fn run_app(
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            let initial_theme = if settings.dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            Theme::change(initial_theme, None, cx);
 
-            let store = cx.new(|_| AppStore::new(rules));
+            let store = cx.new(|_| AppStore::new(rules, settings, tray_handle));
             cx.set_global(GlobalStore(store.clone()));
+
+            // Keep the system tray menu in sync whenever rules, profiles, or settings update.
+            cx.observe(&store, |store, cx| {
+                let visible = !cx.windows().is_empty();
+                store.read(cx).sync_tray(visible);
+            })
+            .detach();
 
             if let Some(ref warning) = startup_warning {
                 let timestamp = Local::now().format("%H:%M:%S").to_string();
@@ -70,6 +82,7 @@ pub fn run_app(
                     }
                 }
             }
+            store.read(cx).sync_tray(!cx.windows().is_empty());
 
             // Periodic OpenRGB CLI availability check (every 5 seconds)
             {
@@ -139,6 +152,7 @@ pub fn run_app(
                         cx.update(|cx| match cmd {
                             TrayCmd::Show => {
                                 open_or_focus_main_window(cx);
+                                store_c.read(cx).sync_tray(true);
                             }
                             TrayCmd::Hide => {
                                 for win in cx.windows() {
@@ -146,6 +160,7 @@ pub fn run_app(
                                         window.remove_window();
                                     });
                                 }
+                                store_c.read(cx).sync_tray(false);
                             }
                             TrayCmd::EnableAll | TrayCmd::DisableAll => {
                                 let enabled = matches!(cmd, TrayCmd::EnableAll);
@@ -195,16 +210,17 @@ pub fn run_app(
                             }
                             TrayCmd::SyncWallpaper => {
                                 let active_win = cx.windows().into_iter().next();
+                                let s = store_c.read(cx).settings.clone();
                                 execute_action_async(
                                     store_c.clone(),
                                     active_win,
                                     "Tray Action".to_string(),
                                     "Wallpaper Sync".to_string(),
                                     RgbAction::MatchWallpaper {
-                                        mode: WallpaperColorMode::Vibrant,
-                                        percent: 100,
-                                        flow_speed_ms: default_flow_speed_ms(),
-                                        flow_fps: default_flow_fps(),
+                                        mode: s.wallpaper_mode,
+                                        percent: s.wallpaper_brightness.clamp(1, 100),
+                                        flow_speed_ms: s.flow_speed_ms,
+                                        flow_fps: s.flow_fps,
                                     },
                                     DeviceTarget::All,
                                     cx,
@@ -302,8 +318,13 @@ fn open_or_focus_main_window(cx: &mut App) {
     };
 
     let store = AppStore::global(cx);
+    let store_on_close = store.clone();
     if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("OpenRGB Ruler");
+        window.on_window_should_close(cx, move |_, cx| {
+            store_on_close.read(cx).sync_tray(false);
+            true
+        });
         cx.new(|cx| AppView::new(store, window, cx))
     }) {
         eprintln!("Failed to open OpenRGB Ruler window: {err}");

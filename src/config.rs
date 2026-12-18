@@ -6,10 +6,76 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::Rule;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Rule, WallpaperColorMode, default_flow_fps, default_flow_speed_ms};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static ZONE_SIZES_LOCK: Mutex<()> = Mutex::new(());
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_port() -> u16 {
+    6742
+}
+
+fn default_brightness() -> u8 {
+    100
+}
+
+fn default_process_poll_ms() -> u64 {
+    1000
+}
+
+fn default_wallpaper_poll_ms() -> u64 {
+    1500
+}
+
+/// Persistent user preferences saved at `~/.config/openrgb-ruler/settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppSettings {
+    #[serde(default = "default_true")]
+    pub dark_mode: bool,
+    #[serde(default = "default_host")]
+    pub openrgb_host: String,
+    #[serde(default = "default_port")]
+    pub openrgb_port: u16,
+    #[serde(default)]
+    pub wallpaper_mode: WallpaperColorMode,
+    #[serde(default = "default_brightness")]
+    pub wallpaper_brightness: u8,
+    #[serde(default = "default_flow_speed_ms")]
+    pub flow_speed_ms: u32,
+    #[serde(default = "default_flow_fps")]
+    pub flow_fps: u8,
+    #[serde(default = "default_process_poll_ms")]
+    pub process_poll_ms: u64,
+    #[serde(default = "default_wallpaper_poll_ms")]
+    pub wallpaper_poll_ms: u64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            openrgb_host: default_host(),
+            openrgb_port: default_port(),
+            wallpaper_mode: WallpaperColorMode::Vibrant,
+            wallpaper_brightness: default_brightness(),
+            flow_speed_ms: default_flow_speed_ms(),
+            flow_fps: default_flow_fps(),
+            process_poll_ms: default_process_poll_ms(),
+            wallpaper_poll_ms: default_wallpaper_poll_ms(),
+        }
+    }
+}
 
 /// Resolve the user's XDG config root without relying on unexpanded `~`.
 pub fn user_config_root() -> PathBuf {
@@ -28,6 +94,30 @@ fn rules_path() -> PathBuf {
 
 fn zone_sizes_path() -> PathBuf {
     config_dir().join("zone_sizes.json")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn load_settings_from(path: &Path) -> AppSettings {
+    if !path.exists() {
+        return AppSettings::default();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_from(&settings_path())
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    write_file_atomic(&settings_path(), content.as_bytes())
 }
 
 pub fn zone_size_key(device_name: &str, zone_name: &str) -> String {
@@ -221,6 +311,21 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), "{ not valid json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_partial_defaults() {
+        let dir = temp_test_dir("settings");
+        let path = dir.join("settings.json");
+        assert_eq!(load_settings_from(&path), AppSettings::default());
+
+        fs::write(&path, r#"{"dark_mode": false, "openrgb_port": 7000}"#).unwrap();
+        let partial = load_settings_from(&path);
+        assert!(!partial.dark_mode);
+        assert_eq!(partial.openrgb_port, 7000);
+        assert_eq!(partial.openrgb_host, "127.0.0.1");
+        assert_eq!(partial.process_poll_ms, 1000);
         let _ = fs::remove_dir_all(&dir);
     }
 }

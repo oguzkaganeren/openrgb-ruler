@@ -5,11 +5,13 @@ use gpui_kit::{
 };
 
 use crate::app_state::{self, SharedRules};
+use crate::config::{self, AppSettings};
 use crate::model::{
     DeviceTarget, RgbAction, RgbDevice, Rule, WallpaperColorMode, format_rgb_hex, parse_hex_rgb,
     scale_rgb_brightness,
 };
 use crate::openrgb;
+use crate::tray::AppTray;
 use crate::wallpaper::{self, WallpaperPalette};
 use crate::watcher;
 
@@ -26,6 +28,8 @@ pub struct ActivityEntry {
 
 pub struct AppStore {
     pub rules: SharedRules,
+    pub settings: AppSettings,
+    pub tray_handle: ksni::Handle<AppTray>,
     pub devices: Vec<RgbDevice>,
     pub profiles: Vec<String>,
     pub openrgb_available: bool,
@@ -44,9 +48,11 @@ pub struct GlobalStore(pub Entity<AppStore>);
 impl Global for GlobalStore {}
 
 impl AppStore {
-    pub fn new(rules: SharedRules) -> Self {
+    pub fn new(rules: SharedRules, settings: AppSettings, tray_handle: ksni::Handle<AppTray>) -> Self {
         Self {
             rules,
+            settings,
+            tray_handle,
             devices: Vec::new(),
             profiles: Vec::new(),
             openrgb_available: false,
@@ -66,6 +72,21 @@ impl AppStore {
 
     pub fn all_rules(&self) -> Vec<Rule> {
         app_state::get_rules(&self.rules)
+    }
+
+    pub fn sync_tray(&self, window_visible: bool) {
+        let rules = app_state::get_rules(&self.rules);
+        let total_rules = rules.len();
+        let active_rules = rules.iter().filter(|r| r.enabled).count();
+        let profiles = self.profiles.clone();
+        let mode_label = self.settings.wallpaper_mode.label().to_string();
+        self.tray_handle.update(|tray| {
+            tray.window_visible = window_visible;
+            tray.active_rules = active_rules;
+            tray.total_rules = total_rules;
+            tray.profiles = profiles;
+            tray.wallpaper_mode_label = mode_label;
+        });
     }
 
     pub fn record_activity(
@@ -295,6 +316,33 @@ impl AppStore {
         }
         changed
     }
+}
+
+/// Persist updated settings asynchronously and apply runtime hooks (endpoint + poll intervals).
+pub fn save_settings_async(store: Entity<AppStore>, next: AppSettings, cx: &mut App) {
+    let host = next.openrgb_host.clone();
+    let port = next.openrgb_port;
+    let proc_ms = next.process_poll_ms;
+    let wp_ms = next.wallpaper_poll_ms;
+    store.update(cx, |s, cx| {
+        s.settings = next.clone();
+        cx.notify();
+    });
+    let visible = !cx.windows().is_empty();
+    store.read(cx).sync_tray(visible);
+
+    watcher::configure_poll_intervals(proc_ms, wp_ms);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor()
+            .spawn(async move {
+                openrgb::configure_endpoint(host, port);
+                if let Err(e) = config::save_settings(&next) {
+                    eprintln!("[settings] Failed to save settings.json: {e}");
+                }
+            })
+            .await;
+    })
+    .detach();
 }
 
 /// Trigger an asynchronous OpenRGB device + profile discovery and update `AppStore`.

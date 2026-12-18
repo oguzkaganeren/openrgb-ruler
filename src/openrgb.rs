@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,7 @@ const IO_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static BACKEND: OnceLock<Mutex<OpenRgbBackend>> = OnceLock::new();
+static CONFIGURED_ENDPOINT: OnceLock<RwLock<(String, u16)>> = OnceLock::new();
 static FLOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -69,15 +70,47 @@ fn backend() -> &'static Mutex<OpenRgbBackend> {
     BACKEND.get_or_init(|| Mutex::new(OpenRgbBackend::new()))
 }
 
+/// Update the default OpenRGB SDK endpoint from saved settings.
+/// Explicit `OPENRGB_HOST` / `OPENRGB_PORT` environment variables still take precedence.
+/// Drops any cached TCP client so the next action connects to the updated server.
+pub fn configure_endpoint(host: String, port: u16) {
+    let trimmed = host.trim();
+    let next_host = if trimmed.is_empty() {
+        DEFAULT_HOST.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let next_port = if port == 0 { DEFAULT_PORT } else { port };
+    let cell = CONFIGURED_ENDPOINT.get_or_init(|| RwLock::new((DEFAULT_HOST.to_string(), DEFAULT_PORT)));
+    let changed = {
+        let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+        let c = guard.0 != next_host || guard.1 != next_port;
+        if c {
+            *guard = (next_host, next_port);
+        }
+        c
+    };
+    if changed {
+        if let Ok(mut b) = backend().lock() {
+            b.client = None;
+            b.initial_discovery_done = false;
+        }
+    }
+}
+
 fn server_host_port() -> (String, u16) {
+    let (cfg_host, cfg_port) = CONFIGURED_ENDPOINT
+        .get()
+        .map(|cell| cell.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_else(|| (DEFAULT_HOST.to_string(), DEFAULT_PORT));
     let host = env::var("OPENRGB_HOST")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+        .unwrap_or(cfg_host);
     let port = env::var("OPENRGB_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT);
+        .unwrap_or(cfg_port);
     (host, port)
 }
 

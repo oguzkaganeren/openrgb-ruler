@@ -1,6 +1,10 @@
-use ksni::menu::StandardItem;
+use ksni::menu::{StandardItem, SubMenu};
 use std::sync::OnceLock;
 use tokio::sync::mpsc::UnboundedSender;
+
+fn escape_menu_label(label: &str) -> String {
+    label.replace('_', "__")
+}
 
 const ICON_32_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 const ICON_64_PNG: &[u8] = include_bytes!("../icons/64x64.png");
@@ -49,11 +53,23 @@ pub enum TrayCmd {
 
 pub struct AppTray {
     sender: UnboundedSender<TrayCmd>,
+    pub window_visible: bool,
+    pub active_rules: usize,
+    pub total_rules: usize,
+    pub profiles: Vec<String>,
+    pub wallpaper_mode_label: String,
 }
 
 impl AppTray {
-    pub fn new(sender: UnboundedSender<TrayCmd>) -> Self {
-        Self { sender }
+    pub fn new(sender: UnboundedSender<TrayCmd>, window_visible: bool) -> Self {
+        Self {
+            sender,
+            window_visible,
+            active_rules: 0,
+            total_rules: 0,
+            profiles: Vec::new(),
+            wallpaper_mode_label: "Vibrant".to_string(),
+        }
     }
 }
 
@@ -75,30 +91,44 @@ impl ksni::Tray for AppTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.sender.send(TrayCmd::Show);
+        let cmd = if self.window_visible {
+            TrayCmd::Hide
+        } else {
+            TrayCmd::Show
+        };
+        let _ = self.sender.send(cmd);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        vec![
+        let toggle_label = if self.window_visible {
+            "Hide Window"
+        } else {
+            "Show Window"
+        };
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![
             StandardItem {
-                label: "Show Window".into(),
+                label: toggle_label.into(),
                 activate: Box::new(|t: &mut Self| {
-                    let _ = t.sender.send(TrayCmd::Show);
+                    let cmd = if t.window_visible {
+                        TrayCmd::Hide
+                    } else {
+                        TrayCmd::Show
+                    };
+                    let _ = t.sender.send(cmd);
                 }),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Hide Window".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.sender.send(TrayCmd::Hide);
-                }),
+                label: format!("Rules: {} / {} active", self.active_rules, self.total_rules),
+                enabled: false,
                 ..Default::default()
             }
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
                 label: "Enable All Rules".into(),
+                enabled: self.active_rules < self.total_rules,
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::EnableAll);
                 }),
@@ -107,14 +137,44 @@ impl ksni::Tray for AppTray {
             .into(),
             StandardItem {
                 label: "Disable All Rules".into(),
+                enabled: self.active_rules > 0,
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::DisableAll);
                 }),
                 ..Default::default()
             }
             .into(),
+        ];
+
+        if !self.profiles.is_empty() {
+            let submenu = self
+                .profiles
+                .iter()
+                .map(|prof| {
+                    let name = prof.clone();
+                    StandardItem {
+                        label: escape_menu_label(prof),
+                        activate: Box::new(move |t: &mut Self| {
+                            let _ = t.sender.send(TrayCmd::LoadProfile(name.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            items.push(
+                SubMenu {
+                    label: "Load Profile".into(),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.extend([
             StandardItem {
-                label: "Sync LEDs to Wallpaper".into(),
+                label: format!("Sync to Wallpaper ({})", self.wallpaper_mode_label),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.sender.send(TrayCmd::SyncWallpaper);
                 }),
@@ -138,6 +198,8 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+
+        items
     }
 }

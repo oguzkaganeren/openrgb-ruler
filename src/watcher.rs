@@ -1,11 +1,11 @@
 use chrono::{Datelike, Local, Timelike};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::time::{Duration, interval};
+use tokio::time::Duration;
 
 use crate::instance;
 use crate::model::{
@@ -17,6 +17,14 @@ use crate::wallpaper::{self, WallpaperPalette};
 
 static IS_LOCKED: AtomicBool = AtomicBool::new(false);
 static RULE_LAST_FIRED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static PROCESS_POLL_MS: AtomicU64 = AtomicU64::new(1000);
+static WALLPAPER_POLL_MS: AtomicU64 = AtomicU64::new(1500);
+
+/// Update polling intervals for the `/proc` process watcher and wallpaper fingerprint watcher.
+pub fn configure_poll_intervals(process_ms: u64, wallpaper_ms: u64) {
+    PROCESS_POLL_MS.store(process_ms.clamp(250, 10_000), Ordering::Relaxed);
+    WALLPAPER_POLL_MS.store(wallpaper_ms.clamp(500, 30_000), Ordering::Relaxed);
+}
 
 const TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -1074,11 +1082,10 @@ async fn theme_watcher(
 
 async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut prev: Option<HashSet<String>> = None;
-    let mut ticker = interval(Duration::from_secs(1));
-    ticker.tick().await;
 
     loop {
-        ticker.tick().await;
+        let wait_ms = PROCESS_POLL_MS.load(Ordering::Relaxed).clamp(250, 10_000);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
         let (watched_start, watched_stop): (
             Vec<(String, ProcessMatchMode)>,
@@ -1162,18 +1169,24 @@ async fn process_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSende
     }
 }
 
-// ── Time-of-day watcher (poll every 1 s, fire once per minute on :00) ────────
+// ── Time-of-day watcher (sleeps until the next minute boundary) ──────────────
+
+fn millis_until_next_minute(second: u32, nanosecond: u32) -> u64 {
+    let secs_left = 59u64.saturating_sub(second.min(59) as u64);
+    let nanos_left = 1_000_000_000u64.saturating_sub(nanosecond.min(999_999_999) as u64);
+    (secs_left * 1000 + nanos_left / 1_000_000 + 25).max(50)
+}
 
 async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut last_fired = String::new();
-    let mut ticker = interval(Duration::from_secs(1));
-    ticker.tick().await;
 
     loop {
-        ticker.tick().await;
-
+        let now = Local::now();
         let has_time_rule = {
-            let Ok(guard) = rules.read() else { continue };
+            let Ok(guard) = rules.read() else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
             guard.iter().any(|r| {
                 r.enabled
                     && r.triggers
@@ -1181,39 +1194,37 @@ async fn time_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
                         .any(|t| matches!(t, Trigger::TimeOfDay { .. }))
             })
         };
-        if !has_time_rule {
-            continue;
+        if has_time_rule {
+            let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
+            if time_str != last_fired {
+                last_fired = time_str.clone();
+                let weekday = now.weekday().num_days_from_sunday() as u8;
+                evaluate_trigger(
+                    &Trigger::TimeOfDay {
+                        time: time_str,
+                        days: vec![weekday],
+                    },
+                    &rules,
+                    &event_tx,
+                )
+                .await;
+            }
         }
 
-        let now = Local::now();
-        let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
-        if time_str == last_fired {
-            continue;
-        }
-        last_fired = time_str.clone();
-
-        let weekday = now.weekday().num_days_from_sunday() as u8;
-        evaluate_trigger(
-            &Trigger::TimeOfDay {
-                time: time_str,
-                days: vec![weekday],
-            },
-            &rules,
-            &event_tx,
-        )
-        .await;
+        let after = Local::now();
+        let wait_ms = millis_until_next_minute(after.second(), after.nanosecond());
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
-// ── Wallpaper watcher (poll lightweight fingerprint every 1.5 s when active) ─
+// ── Wallpaper watcher (poll lightweight fingerprint when active) ─────────────
 
 async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
     let mut prev_fingerprint: Option<String> = None;
-    let mut ticker = interval(Duration::from_millis(1500));
-    ticker.tick().await;
 
     loop {
-        ticker.tick().await;
+        let wait_ms = WALLPAPER_POLL_MS.load(Ordering::Relaxed).clamp(500, 30_000);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
         let has_wallpaper_rule = {
             let Ok(guard) = rules.read() else { continue };
@@ -1431,6 +1442,8 @@ mod tests {
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
         assert_eq!(next_backoff(Duration::from_secs(16)), MAX_BACKOFF);
         assert_eq!(next_backoff(MAX_BACKOFF), MAX_BACKOFF);
+        assert_eq!(millis_until_next_minute(0, 0), 60_025);
+        assert_eq!(millis_until_next_minute(59, 500_000_000), 525);
     }
 
     #[test]

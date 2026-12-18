@@ -15,8 +15,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use app_state::new_shared_rules;
+use config::AppSettings;
 use instance::InstanceAcquire;
-use model::{DeviceTarget, RgbAction, WallpaperColorMode, default_flow_fps, default_flow_speed_ms, normalize_hex};
+use model::{DeviceTarget, RgbAction, normalize_hex};
 use tokio::sync::mpsc;
 use tray::{AppTray, TrayCmd};
 
@@ -65,7 +66,7 @@ fn print_usage() {
     );
 }
 
-fn try_handle_cli() -> Option<ExitCode> {
+fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -206,10 +207,10 @@ fn try_handle_cli() -> Option<ExitCode> {
         }
         let res = openrgb::execute_action(
             &RgbAction::MatchWallpaper {
-                mode: WallpaperColorMode::Vibrant,
-                percent: 100,
-                flow_speed_ms: default_flow_speed_ms(),
-                flow_fps: default_flow_fps(),
+                mode: settings.wallpaper_mode,
+                percent: settings.wallpaper_brightness.clamp(1, 100),
+                flow_speed_ms: settings.flow_speed_ms,
+                flow_fps: settings.flow_fps,
             },
             &DeviceTarget::All,
         );
@@ -227,7 +228,11 @@ fn try_handle_cli() -> Option<ExitCode> {
 }
 
 fn main() -> ExitCode {
-    if let Some(code) = try_handle_cli() {
+    let settings = config::load_settings();
+    openrgb::configure_endpoint(settings.openrgb_host.clone(), settings.openrgb_port);
+    watcher::configure_poll_intervals(settings.process_poll_ms, settings.wallpaper_poll_ms);
+
+    if let Some(code) = try_handle_cli(&settings) {
         return code;
     }
 
@@ -260,7 +265,9 @@ fn main() -> ExitCode {
     }
 
     // ksni runs the system tray on its own D-Bus thread
-    ksni::TrayService::new(AppTray::new(tray_tx.clone())).spawn();
+    let tray_service = ksni::TrayService::new(AppTray::new(tray_tx.clone(), !start_in_tray));
+    let tray_handle = tray_service.handle();
+    tray_service.spawn();
 
     // Background Tokio runtime runs all DBus, process, idle, schedule, and signal handlers
     let rules_for_watchers = rules.clone();
@@ -277,7 +284,15 @@ fn main() -> ExitCode {
         });
     });
 
-    ui::run_app(start_in_tray, rules, startup_warning, tray_rx, watcher_rx);
+    ui::run_app(
+        start_in_tray,
+        rules,
+        settings,
+        startup_warning,
+        tray_handle,
+        tray_rx,
+        watcher_rx,
+    );
     openrgb::shutdown();
     ExitCode::SUCCESS
 }
