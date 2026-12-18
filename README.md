@@ -73,6 +73,7 @@ cargo build --release
 # Trigger actions via CLI (forwards to the running instance, or executes directly)
 ./target/release/openrgb-ruler --run-rule "Gaming"
 ./target/release/openrgb-ruler --group "Work"
+./target/release/openrgb-ruler --install-service
 ./target/release/openrgb-ruler --profile "Night"
 ./target/release/openrgb-ruler --color 06B6D4 --brightness 80
 ./target/release/openrgb-ruler --sync-wallpaper

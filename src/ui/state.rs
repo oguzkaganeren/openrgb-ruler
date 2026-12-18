@@ -86,6 +86,7 @@ impl AppStore {
         let total_rules = rules.len();
         let active_rules = rules.iter().filter(|r| r.enabled).count();
         let profiles = self.profiles.clone();
+        let groups = app_state::list_groups(&self.rules);
         let mode_label = self.settings.wallpaper_mode.label().to_string();
         cx.background_executor()
             .spawn(async move {
@@ -94,6 +95,7 @@ impl AppStore {
                     tray.active_rules = active_rules;
                     tray.total_rules = total_rules;
                     tray.profiles = profiles;
+                    tray.groups = groups;
                     tray.wallpaper_mode_label = mode_label;
                 });
             })

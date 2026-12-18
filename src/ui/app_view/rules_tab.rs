@@ -181,6 +181,34 @@ impl AppView {
         let store_for_groups = self.store.clone();
         let view_for_sim = cx.entity().clone();
         let rule_groups = app_state::list_groups(&self.store.read(cx).rules);
+        let mut sim_triggers = vec![
+            Trigger::SystemLock,
+            Trigger::SystemUnlock,
+            Trigger::SessionActive,
+            Trigger::Suspend,
+            Trigger::Resume,
+            Trigger::WallpaperChanged,
+            Trigger::PowerAc,
+            Trigger::PowerBattery,
+            Trigger::ThemeDark,
+            Trigger::ThemeLight,
+            Trigger::MediaPlaying,
+            Trigger::MediaPaused,
+            Trigger::CameraActive,
+            Trigger::CameraInactive,
+            Trigger::TemperatureAbove { threshold_c: 80 },
+        ];
+        for r in self.store.read(cx).all_rules() {
+            for t in r.triggers {
+                if matches!(
+                    t,
+                    Trigger::TemperatureAbove { .. } | Trigger::ActiveWindowMatch { .. }
+                ) && !sim_triggers.contains(&t)
+                {
+                    sim_triggers.push(t);
+                }
+            }
+        }
         let has_rules = total_count > 0;
         let kpi_surface = if p.is_dark {
             p.surface.opacity(0.86)
@@ -310,23 +338,7 @@ impl AppView {
                                         .dropdown_menu_with_anchor(
                                             Anchor::TopRight,
                                             move |mut menu, _, _| {
-                                                let triggers = [
-                                                    Trigger::SystemLock,
-                                                    Trigger::SystemUnlock,
-                                                    Trigger::SessionActive,
-                                                    Trigger::Suspend,
-                                                    Trigger::Resume,
-                                                    Trigger::WallpaperChanged,
-                                                    Trigger::PowerAc,
-                                                    Trigger::PowerBattery,
-                                                    Trigger::ThemeDark,
-                                                    Trigger::ThemeLight,
-                                                    Trigger::MediaPlaying,
-                                                    Trigger::MediaPaused,
-                                                    Trigger::CameraActive,
-                                                    Trigger::CameraInactive,
-                                                ];
-                                                for trig in triggers {
+                                                for trig in &sim_triggers {
                                                     let v = view_for_sim.clone();
                                                     let t = trig.clone();
                                                     menu = menu.item(
@@ -1299,6 +1311,19 @@ impl AppView {
                                         .text_color(if enabled { p.text } else { p.text_muted })
                                         .child(rule_name),
                                 )
+                                .when_some(rule.group.clone(), |this, grp| {
+                                    this.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(p.accent_soft)
+                                            .text_size(px(10.))
+                                            .font_medium()
+                                            .text_color(p.accent)
+                                            .child(grp),
+                                    )
+                                })
                                 .when(!enabled, |this| {
                                     this.child(
                                         div()

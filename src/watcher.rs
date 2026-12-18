@@ -1851,6 +1851,74 @@ fn parse_sway_focused_window(json: &str) -> Option<(String, String)> {
     find_sway_focused(&root)
 }
 
+fn parse_xprop_wm_class(output: &str) -> Option<String> {
+    // Format: WM_CLASS(STRING) = "instance", "Class"
+    let (_, rhs) = output.split_once('=')?;
+    let mut parts = rhs.split('"').skip(1).step_by(2);
+    let first = parts.next();
+    let second = parts.next();
+    second
+        .or(first)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_xprop_wm_name(output: &str) -> Option<String> {
+    // Format: _NET_WM_NAME(UTF8_STRING) = "Window Title"
+    let (_, rhs) = output.split_once('=')?;
+    let trimmed = rhs.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn query_x11_active_window() -> Option<(String, String)> {
+    if !crate::util::has_binary("xprop") {
+        return None;
+    }
+    let root_out = std::process::Command::new("xprop")
+        .args(["-root", "_NET_ACTIVE_WINDOW"])
+        .output()
+        .ok()?;
+    if !root_out.status.success() {
+        return None;
+    }
+    let root_text = String::from_utf8(root_out.stdout).ok()?;
+    let win_id = root_text.split_whitespace().last()?.trim();
+    if win_id.is_empty() || win_id == "0x0" {
+        return None;
+    }
+    let prop_out = std::process::Command::new("xprop")
+        .args(["-id", win_id, "WM_CLASS", "_NET_WM_NAME"])
+        .output()
+        .ok()?;
+    if !prop_out.status.success() {
+        return None;
+    }
+    let prop_text = String::from_utf8(prop_out.stdout).ok()?;
+    let mut class = String::new();
+    let mut title = String::new();
+    for line in prop_text.lines() {
+        if line.starts_with("WM_CLASS")
+            && let Some(c) = parse_xprop_wm_class(line)
+        {
+            class = c;
+        } else if line.starts_with("_NET_WM_NAME")
+            && let Some(t) = parse_xprop_wm_name(line)
+        {
+            title = t;
+        }
+    }
+    if class.is_empty() && title.is_empty() {
+        None
+    } else {
+        Some((class, title))
+    }
+}
+
 fn query_active_window() -> Option<(String, String)> {
     if crate::util::has_binary("hyprctl")
         && let Ok(out) = std::process::Command::new("hyprctl")
@@ -1872,7 +1940,7 @@ fn query_active_window() -> Option<(String, String)> {
     {
         return Some(win);
     }
-    None
+    query_x11_active_window()
 }
 
 async fn active_window_watcher(
@@ -2189,6 +2257,15 @@ mod tests {
         assert_eq!(
             parse_sway_focused_window(sway),
             Some(("firefox".into(), "GitHub".into()))
+        );
+
+        assert_eq!(
+            parse_xprop_wm_class(r#"WM_CLASS(STRING) = "code", "Code""#),
+            Some("Code".into())
+        );
+        assert_eq!(
+            parse_xprop_wm_name(r#"_NET_WM_NAME(UTF8_STRING) = "main.rs - OpenRGB Ruler""#),
+            Some("main.rs - OpenRGB Ruler".into())
         );
     }
 }

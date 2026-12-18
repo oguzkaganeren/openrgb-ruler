@@ -58,6 +58,7 @@ pub struct AppTray {
     pub active_rules: usize,
     pub total_rules: usize,
     pub profiles: Vec<String>,
+    pub groups: Vec<String>,
     pub wallpaper_mode_label: String,
 }
 
@@ -69,6 +70,7 @@ impl AppTray {
             active_rules: 0,
             total_rules: 0,
             profiles: Vec::new(),
+            groups: Vec::new(),
             wallpaper_mode_label: "Vibrant".to_string(),
         }
     }
@@ -146,6 +148,32 @@ impl ksni::Tray for AppTray {
             }
             .into(),
         ];
+
+        if !self.groups.is_empty() {
+            let submenu = self
+                .groups
+                .iter()
+                .map(|grp| {
+                    let name = grp.clone();
+                    StandardItem {
+                        label: escape_menu_label(grp),
+                        activate: Box::new(move |t: &mut Self| {
+                            let _ = t.sender.send(TrayCmd::ActivateGroup(name.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            items.push(
+                SubMenu {
+                    label: "Switch Group".into(),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
 
         if !self.profiles.is_empty() {
             let submenu = self

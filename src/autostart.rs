@@ -41,6 +41,32 @@ pub fn format_desktop_entry(exe_str: &str) -> String {
     )
 }
 
+pub fn format_systemd_user_service(exe_str: &str) -> String {
+    let escaped = escape_desktop_exec_arg(exe_str);
+    format!(
+        "[Unit]\nDescription=OpenRGB Ruler automation daemon\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart={escaped} --tray\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
+pub fn install_systemd_user_service() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Cannot determine executable path: {e}"))?;
+        let path = crate::config::user_config_root()
+            .join("systemd")
+            .join("user")
+            .join("openrgb-ruler.service");
+        let unit = format_systemd_user_service(&exe.to_string_lossy());
+        crate::config::write_file_atomic(&path, unit.as_bytes())?;
+        Ok(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("systemd user services are only supported on Linux".into())
+    }
+}
+
 pub fn get_autostart() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -90,5 +116,9 @@ mod tests {
         let entry = format_desktop_entry("/opt/My Apps/openrgb-ruler");
         assert!(entry.contains("Exec=\"/opt/My Apps/openrgb-ruler\" --tray"));
         assert!(entry.contains("Icon=openrgb-ruler"));
+
+        let unit = format_systemd_user_service("/usr/bin/openrgb-ruler");
+        assert!(unit.contains("ExecStart=/usr/bin/openrgb-ruler --tray"));
+        assert!(unit.contains("WantedBy=default.target"));
     }
 }

@@ -160,6 +160,20 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         });
     }
 
+    if args.iter().any(|a| a == "--install-service") {
+        return Some(match autostart::install_systemd_user_service() {
+            Ok(path) => {
+                println!("Installed systemd user unit: {}", path.display());
+                println!("Enable with: systemctl --user enable --now openrgb-ruler.service");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
     if let Some(group_name) = flag_val("--group") {
         if instance::send_command(&format!("GROUP {group_name}")).is_ok() {
             return Some(ExitCode::SUCCESS);
