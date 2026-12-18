@@ -187,8 +187,10 @@ pub struct RuleEditorView {
     error_message: Option<String>,
     info_message: Option<String>,
     testing_action: bool,
+    preview_tick: u64,
 
     _subscriptions: Vec<Subscription>,
+    _preview_task: Task<()>,
 }
 
 impl RuleEditorView {
@@ -709,7 +711,29 @@ impl RuleEditorView {
             error_message: None,
             info_message: None,
             testing_action: false,
+            preview_tick: 0,
             _subscriptions: subscriptions,
+            _preview_task: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(80))
+                        .await;
+                    let keep_going = this.update(cx, |view, cx| {
+                        let is_animated = view.action_tab == 7
+                            || view.action_tab == 8
+                            || view.action_tab == 9
+                            || (view.action_tab == 3
+                                && view.wallpaper_mode == WallpaperColorMode::Flow);
+                        if is_animated {
+                            view.preview_tick = view.preview_tick.wrapping_add(1);
+                            cx.notify();
+                        }
+                    });
+                    if keep_going.is_err() {
+                        break;
+                    }
+                }
+            }),
         };
 
         for a in initial_assignments {

@@ -17,6 +17,7 @@ All notable changes to **OpenRGB Ruler** are documented in this file.
 - **Active Window Trigger**: `Trigger::ActiveWindowMatch` supporting Hyprland (`hyprctl activewindow -j`) and Sway (`swaymsg -t get_tree`), polled only when enabled rules use it.
 - **Gradient Wave, Battery Gradient & Ambient Sync**: `RgbAction::GradientWave`, `RgbAction::BatteryGradient` (`/sys/class/power_supply/BAT*`), and low-FPS `RgbAction::AmbientSync` (`grim` / ImageMagick `import`).
 - **UX & Desktop Polish**: Group badges on rule cards, `Switch Group` tray submenu, dynamic `Simulate` menu entries (including custom temperature/window triggers), X11 `xprop` fallback for `ActiveWindowMatch`, and `--install-service` systemd user unit installer.
+- **Live LED Strip Effect Preview**: Animated 16-LED preview bar in the rule editor for `Flash`, `Breathe`, `Gradient Wave`, and wallpaper `Color Flow`.
 
 ## [3.1.0] - Previous Release
 - Desktop wallpaper and Waywallen RGB color sync with smooth Color Flow transitions.

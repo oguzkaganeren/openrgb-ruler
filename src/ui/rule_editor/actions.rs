@@ -1,6 +1,86 @@
 use super::*;
 
 impl RuleEditorView {
+    fn render_effect_preview(&self, mode: &str, cx: &Context<Self>) -> impl IntoElement {
+        const LED_COUNT: usize = 16;
+        let tick = self.preview_tick as f32;
+        let scale = (self.brightness.clamp(1, 100) as f32) / 100.0;
+        let base_a = crate::model::parse_hex_rgb(&self.color_hex).unwrap_or((6, 182, 212));
+        let base_b_raw = self.wave_hex_b_input.read(cx).value().to_string();
+        let base_b = crate::model::parse_hex_rgb(&base_b_raw).unwrap_or((236, 72, 153));
+        let theme = cx.theme().clone();
+
+        let mix = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| -> (u8, u8, u8) {
+            let t = t.clamp(0.0, 1.0);
+            (
+                (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+                (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+                (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+            )
+        };
+        let to_hsla = |rgb: (u8, u8, u8), mult: f32| -> Hsla {
+            let r = (rgb.0 as f32 * mult).round().clamp(0.0, 255.0) as u8;
+            let g = (rgb.1 as f32 * mult).round().clamp(0.0, 255.0) as u8;
+            let b = (rgb.2 as f32 * mult).round().clamp(0.0, 255.0) as u8;
+            hex_to_hsla(&crate::model::format_rgb_hex(r, g, b))
+        };
+
+        let palette: Vec<(u8, u8, u8)> = self
+            .store
+            .read(cx)
+            .wallpaper_palette
+            .as_ref()
+            .map(|p| {
+                p.colors
+                    .iter()
+                    .filter_map(|h| crate::model::parse_hex_rgb(h))
+                    .collect()
+            })
+            .filter(|v: &Vec<_>| !v.is_empty())
+            .unwrap_or_else(|| vec![(6, 182, 212), (99, 102, 241), (236, 72, 153), (245, 158, 11)]);
+
+        h_flex()
+            .w_full()
+            .gap_1()
+            .p_2()
+            .rounded(theme.radius_tokens().md)
+            .bg(rgb(0x0B0C10))
+            .border_1()
+            .border_color(theme.border)
+            .children((0..LED_COUNT).map(|i| {
+                let phase = i as f32 / LED_COUNT as f32;
+                let color = match mode {
+                    "breathe" => {
+                        let s = 0.08 + 0.92 * ((tick * 0.22).sin() * 0.5 + 0.5);
+                        to_hsla(base_a, s * scale)
+                    }
+                    "flash" => {
+                        let on = ((tick as u64) / 4).is_multiple_of(2);
+                        to_hsla(base_a, if on { scale } else { 0.05 })
+                    }
+                    "wave" => {
+                        let t = ((tick * 0.14 + phase * std::f32::consts::TAU).sin() * 0.5 + 0.5)
+                            .clamp(0.0, 1.0);
+                        to_hsla(mix(base_a, base_b, t), scale)
+                    }
+                    _ => {
+                        // wallpaper color flow
+                        let n = palette.len() as f32;
+                        let pos = (tick * 0.08 + phase * n).rem_euclid(n);
+                        let i0 = pos.floor() as usize % palette.len();
+                        let i1 = (i0 + 1) % palette.len();
+                        let t = pos.fract();
+                        to_hsla(mix(palette[i0], palette[i1], t), scale)
+                    }
+                };
+                div()
+                    .flex_1()
+                    .h(px(10.))
+                    .rounded(px(3.))
+                    .bg(color)
+            }))
+    }
+
     pub(super) fn render_action_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let store_snap = self.store.read(cx);
@@ -733,7 +813,7 @@ impl RuleEditorView {
                                 .child(Slider::new(&self.brightness_slider)),
                         )
                         .when(active_mode == WallpaperColorMode::Flow, |this| {
-                            this.child(
+                            this.child(self.render_effect_preview("flow", cx)).child(
                                 h_flex()
                                     .gap_4()
                                     .items_center()
@@ -1006,6 +1086,7 @@ impl RuleEditorView {
                                         ),
                                 ),
                         )
+                        .child(self.render_effect_preview("flash", cx))
                         .child(
                             div()
                                 .text_xs()
@@ -1050,6 +1131,7 @@ impl RuleEditorView {
                                         ),
                                 ),
                         )
+                        .child(self.render_effect_preview("breathe", cx))
                         .child(
                             div()
                                 .text_xs()
@@ -1110,6 +1192,7 @@ impl RuleEditorView {
                                         ),
                                 ),
                         )
+                        .child(self.render_effect_preview("wave", cx))
                         .child(
                             div()
                                 .text_xs()
