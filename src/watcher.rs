@@ -6,11 +6,70 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, interval};
 
+use crate::instance;
 use crate::model::{Rule, Trigger};
 use crate::openrgb;
 use crate::wallpaper::{self, WallpaperPalette};
 
 const TRIGGER_DEDUP_WINDOW: Duration = Duration::from_millis(1200);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const HEALTHY_RUN_RESET: Duration = Duration::from_secs(30);
+const SUSPEND_ACTION_TIMEOUT: Duration = Duration::from_secs(4);
+
+type SharedSystemBus = Arc<tokio::sync::Mutex<Option<zbus::Connection>>>;
+
+fn next_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_BACKOFF)
+}
+
+async fn get_system_connection(bus: &SharedSystemBus) -> zbus::Result<zbus::Connection> {
+    let mut guard = bus.lock().await;
+    if let Some(ref conn) = *guard {
+        return Ok(conn.clone());
+    }
+    let conn = zbus::Connection::system().await?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+async fn invalidate_system_connection(bus: &SharedSystemBus, failed: &zbus::Connection) {
+    let mut guard = bus.lock().await;
+    if guard.as_ref().is_some_and(|c| c.unique_name() == failed.unique_name()) {
+        *guard = None;
+    }
+}
+
+async fn run_with_backoff<F, Fut>(name: &'static str, mut task: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = zbus::Result<()>>,
+{
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        let started = Instant::now();
+        let outcome = task().await;
+        if started.elapsed() >= HEALTHY_RUN_RESET {
+            backoff = INITIAL_BACKOFF;
+        }
+        match outcome {
+            Ok(()) => {
+                eprintln!(
+                    "[watcher] {name} stream ended; reconnecting in {}s",
+                    backoff.as_secs()
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[watcher] {name} DBus error: {e}; retrying in {}s",
+                    backoff.as_secs()
+                );
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = next_backoff(backoff);
+    }
+}
 
 static RECENT_TRIGGERS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -97,54 +156,57 @@ trait Login1Session {
 trait Login1Manager {
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+
+    fn inhibit(
+        &self,
+        what: &str,
+        who: &str,
+        why: &str,
+        mode: &str,
+    ) -> zbus::Result<zbus::zvariant::OwnedFd>;
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Spawn all background watcher tasks. Called once at app startup.
 pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<WatcherEvent>) {
-    let r1 = rules.clone();
-    let tx1 = event_tx.clone();
-    let r2 = rules.clone();
-    let tx2 = event_tx.clone();
-    let r3 = rules.clone();
-    let tx3 = event_tx.clone();
-    let r4 = rules.clone();
-    let tx4 = event_tx.clone();
-    let r5 = rules.clone();
-    let tx5 = event_tx.clone();
-    let r6 = rules.clone();
-    let tx6 = event_tx.clone();
-    let r7 = rules;
-    let tx7 = event_tx;
+    let system_bus: SharedSystemBus = Arc::new(tokio::sync::Mutex::new(None));
 
-    tokio::spawn(async move {
-        if let Err(e) = screensaver_watcher(r1, tx1).await {
-            eprintln!("[watcher] ScreenSaver DBus error: {e}");
-        }
-    });
+    {
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("ScreenSaver", || screensaver_watcher(r.clone(), tx.clone())).await;
+        });
+    }
 
-    tokio::spawn(async move {
-        if let Err(e) = login1_watcher(r2, tx2).await {
-            eprintln!("[watcher] login1 DBus error: {e}");
-        }
-    });
+    {
+        let bus = system_bus.clone();
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("login1-session", || {
+                login1_session_watcher(bus.clone(), r.clone(), tx.clone())
+            })
+            .await;
+        });
+    }
 
-    tokio::spawn(async move {
-        if let Err(e) = sleep_watcher(r3, tx3).await {
-            eprintln!("[watcher] login1 sleep DBus error: {e}");
-        }
-    });
+    {
+        let bus = system_bus;
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("login1-sleep", || {
+                sleep_watcher(bus.clone(), r.clone(), tx.clone())
+            })
+            .await;
+        });
+    }
 
-    tokio::spawn(process_watcher(r4, tx4));
-    tokio::spawn(time_watcher(r5, tx5));
-    tokio::spawn(wallpaper_watcher(r7, tx7));
-
-    tokio::spawn(async move {
-        if let Err(e) = idle_watcher(r6, tx6).await {
-            eprintln!("[watcher] login1 idle DBus error: {e}");
-        }
-    });
+    tokio::spawn(process_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(time_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(wallpaper_watcher(rules, event_tx));
 }
 
 // ── Rule evaluator ────────────────────────────────────────────────────────────
@@ -249,12 +311,14 @@ async fn screensaver_watcher(
 
     while let Some(signal) = stream.next().await {
         let args = signal.args()?;
-        let trigger = if *args.active() {
-            Trigger::SystemLock
+        if *args.active() {
+            evaluate_trigger(&Trigger::SystemLock, &rules, &event_tx).await;
         } else {
-            Trigger::SessionActive
-        };
-        evaluate_trigger(&trigger, &rules, &event_tx).await;
+            // Emit both so SystemUnlock works even on compositors where login1 doesn't send Unlock;
+            // duplicate triggers are suppressed by `is_duplicate_trigger`.
+            evaluate_trigger(&Trigger::SystemUnlock, &rules, &event_tx).await;
+            evaluate_trigger(&Trigger::SessionActive, &rules, &event_tx).await;
+        }
     }
 
     Ok(())
@@ -283,9 +347,10 @@ async fn resolve_own_session_path(
     let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
         manager.call("ListSessions", &()).await?;
 
+    let my_uid = instance::current_uid();
     let connection = manager.connection();
-    for (_id, _uid, _user, seat, path) in &sessions {
-        if seat.is_empty() {
+    for (_id, uid, _user, seat, path) in &sessions {
+        if seat.is_empty() || my_uid.is_some_and(|u| *uid != u) {
             continue;
         }
         let props = zbus::Proxy::new(
@@ -304,18 +369,30 @@ async fn resolve_own_session_path(
 
     sessions
         .into_iter()
-        .find(|(_, _, _, seat, _)| !seat.is_empty())
+        .find(|(_, uid, _, seat, _)| !seat.is_empty() && my_uid.is_none_or(|u| *uid == u))
         .map(|(_, _, _, _, path)| path)
-        .ok_or_else(|| zbus::Error::Failure("no seat-bound logind session found".into()))
+        .ok_or_else(|| zbus::Error::Failure("no seat-bound logind session found for current user".into()))
 }
 
-async fn login1_watcher(
+async fn login1_session_watcher(
+    system_bus: SharedSystemBus,
     rules: Arc<RwLock<Vec<Rule>>>,
     event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
-    let connection = zbus::Connection::system().await?;
+    let connection = get_system_connection(&system_bus).await?;
+    let res = login1_session_watcher_inner(&connection, rules, event_tx).await;
+    if res.is_err() {
+        invalidate_system_connection(&system_bus, &connection).await;
+    }
+    res
+}
 
-    let manager: zbus::Proxy<'_> = zbus::proxy::Builder::new(&connection)
+async fn login1_session_watcher_inner(
+    connection: &zbus::Connection,
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let manager: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
         .destination("org.freedesktop.login1")?
         .path("/org/freedesktop/login1")?
         .interface("org.freedesktop.login1.Manager")?
@@ -324,7 +401,7 @@ async fn login1_watcher(
 
     let session_path = resolve_own_session_path(&manager).await?;
 
-    let session: Login1SessionProxy<'_> = Login1SessionProxy::builder(&connection)
+    let session: Login1SessionProxy<'_> = Login1SessionProxy::builder(connection)
         .path(session_path)?
         .build()
         .await?;
@@ -332,106 +409,146 @@ async fn login1_watcher(
     let mut lock_stream = session.receive_lock().await?;
     let mut unlock_stream = session.receive_unlock().await?;
     let mut locked_hint_stream = session.receive_locked_hint_changed().await;
+    let mut idle_hint_stream = session.receive_idle_hint_changed().await;
+
+    let mut prev_locked: Option<bool> = None;
+    let mut prev_idle: Option<bool> = None;
+    let mut pending_idle: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
         tokio::select! {
             Some(_) = lock_stream.next() => {
+                prev_locked = Some(true);
                 evaluate_trigger(&Trigger::SystemLock, &rules, &event_tx).await;
             }
             Some(_) = unlock_stream.next() => {
+                prev_locked = Some(false);
                 evaluate_trigger(&Trigger::SystemUnlock, &rules, &event_tx).await;
             }
             Some(change) = locked_hint_stream.next() => {
                 if let Ok(locked) = change.get().await {
-                    let trigger = if locked { Trigger::SystemLock } else { Trigger::SystemUnlock };
-                    evaluate_trigger(&trigger, &rules, &event_tx).await;
+                    let was = prev_locked.replace(locked);
+                    if was.is_some() && was != Some(locked) {
+                        let trigger = if locked { Trigger::SystemLock } else { Trigger::SystemUnlock };
+                        evaluate_trigger(&trigger, &rules, &event_tx).await;
+                    }
+                }
+            }
+            Some(change) = idle_hint_stream.next() => {
+                if let Ok(idle) = change.get().await {
+                    let was = prev_idle.replace(idle);
+                    if was == Some(idle) {
+                        continue;
+                    }
+                    for handle in pending_idle.drain(..) {
+                        handle.abort();
+                    }
+                    if was.is_none() {
+                        // Skip initial cached property emission at subscription time.
+                        continue;
+                    }
+                    if !idle {
+                        evaluate_trigger(&Trigger::SessionActive, &rules, &event_tx).await;
+                        continue;
+                    }
+
+                    let thresholds: HashSet<u64> = {
+                        let Ok(guard) = rules.read() else { continue };
+                        guard
+                            .iter()
+                            .filter(|r| r.enabled)
+                            .flat_map(|r| {
+                                r.triggers.iter().filter_map(|t| match t {
+                                    Trigger::SessionIdle { seconds } => Some(*seconds),
+                                    _ => None,
+                                })
+                            })
+                            .collect()
+                    };
+
+                    for secs in thresholds {
+                        let rules = rules.clone();
+                        let event_tx = event_tx.clone();
+                        pending_idle.push(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(secs)).await;
+                            evaluate_trigger(&Trigger::SessionIdle { seconds: secs }, &rules, &event_tx).await;
+                        }));
+                    }
                 }
             }
             else => break,
         }
     }
 
-    Ok(())
-}
-
-// ── DBus: login1 Manager (suspend / resume) ───────────────────────────────────
-
-async fn sleep_watcher(
-    rules: Arc<RwLock<Vec<Rule>>>,
-    event_tx: UnboundedSender<WatcherEvent>,
-) -> zbus::Result<()> {
-    let connection = zbus::Connection::system().await?;
-    let proxy = Login1ManagerProxy::new(&connection).await?;
-    let mut stream = proxy.receive_prepare_for_sleep().await?;
-
-    while let Some(signal) = stream.next().await {
-        let args = signal.args()?;
-        let trigger = if *args.start() {
-            Trigger::Suspend
-        } else {
-            Trigger::Resume
-        };
-        evaluate_trigger(&trigger, &rules, &event_tx).await;
+    for handle in pending_idle.drain(..) {
+        handle.abort();
     }
 
     Ok(())
 }
 
-// ── DBus: login1 Session IdleHint (approximate session-idle duration) ────────
+// ── DBus: login1 Manager (suspend / resume with delay inhibitor) ─────────────
 
-async fn idle_watcher(
+async fn acquire_sleep_inhibitor(
+    proxy: &Login1ManagerProxy<'_>,
+) -> Option<zbus::zvariant::OwnedFd> {
+    match proxy
+        .inhibit(
+            "sleep",
+            "OpenRGB Ruler",
+            "Apply RGB lighting rules before system suspend",
+            "delay",
+        )
+        .await
+    {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            eprintln!("[watcher] Could not acquire sleep delay inhibitor: {e}");
+            None
+        }
+    }
+}
+
+async fn sleep_watcher(
+    system_bus: SharedSystemBus,
     rules: Arc<RwLock<Vec<Rule>>>,
     event_tx: UnboundedSender<WatcherEvent>,
 ) -> zbus::Result<()> {
-    let connection = zbus::Connection::system().await?;
+    let connection = get_system_connection(&system_bus).await?;
+    let res = sleep_watcher_inner(&connection, rules, event_tx).await;
+    if res.is_err() {
+        invalidate_system_connection(&system_bus, &connection).await;
+    }
+    res
+}
 
-    let manager: zbus::Proxy<'_> = zbus::proxy::Builder::new(&connection)
-        .destination("org.freedesktop.login1")?
-        .path("/org/freedesktop/login1")?
-        .interface("org.freedesktop.login1.Manager")?
-        .build()
-        .await?;
+async fn sleep_watcher_inner(
+    connection: &zbus::Connection,
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let proxy = Login1ManagerProxy::new(connection).await?;
+    let mut stream = proxy.receive_prepare_for_sleep().await?;
+    let mut inhibitor = acquire_sleep_inhibitor(&proxy).await;
 
-    let session_path = resolve_own_session_path(&manager).await?;
-
-    let session: Login1SessionProxy<'_> = Login1SessionProxy::builder(&connection)
-        .path(session_path)?
-        .build()
-        .await?;
-
-    let mut idle_hint_stream = session.receive_idle_hint_changed().await;
-    let mut pending: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-    while let Some(change) = idle_hint_stream.next().await {
-        for handle in pending.drain(..) {
-            handle.abort();
-        }
-
-        let Ok(true) = change.get().await else {
-            continue;
-        };
-
-        let thresholds: HashSet<u64> = {
-            let Ok(guard) = rules.read() else { continue };
-            guard
-                .iter()
-                .filter(|r| r.enabled)
-                .flat_map(|r| {
-                    r.triggers.iter().filter_map(|t| match t {
-                        Trigger::SessionIdle { seconds } => Some(*seconds),
-                        _ => None,
-                    })
-                })
-                .collect()
-        };
-
-        for secs in thresholds {
-            let rules = rules.clone();
-            let event_tx = event_tx.clone();
-            pending.push(tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                evaluate_trigger(&Trigger::SessionIdle { seconds: secs }, &rules, &event_tx).await;
-            }));
+    while let Some(signal) = stream.next().await {
+        let args = signal.args()?;
+        if *args.start() {
+            // Run suspend rule while holding the delay inhibitor so hardware updates finish
+            // before systemd freezes the machine.
+            if tokio::time::timeout(
+                SUSPEND_ACTION_TIMEOUT,
+                evaluate_trigger(&Trigger::Suspend, &rules, &event_tx),
+            )
+            .await
+            .is_err()
+            {
+                eprintln!("[watcher] Suspend action timed out after {}s", SUSPEND_ACTION_TIMEOUT.as_secs());
+            }
+            drop(inhibitor.take());
+        } else {
+            inhibitor = acquire_sleep_inhibitor(&proxy).await;
+            evaluate_trigger(&Trigger::Resume, &rules, &event_tx).await;
         }
     }
 
@@ -692,6 +809,13 @@ mod tests {
                 days: vec![5]
             }
         ));
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps_at_max() {
+        assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
+        assert_eq!(next_backoff(Duration::from_secs(16)), MAX_BACKOFF);
+        assert_eq!(next_backoff(MAX_BACKOFF), MAX_BACKOFF);
     }
 
     #[test]

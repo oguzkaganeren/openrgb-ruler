@@ -8,7 +8,8 @@ Guidelines for AI coding agents working in the **OpenRGB Ruler** repository.
 
 ### Key Modules
 
-- `src/main.rs` — Application entrypoint, tray service, Tokio watcher runtime, and OpenRGB shutdown hook.
+- `src/main.rs` — Application entrypoint, single-instance guard, POSIX signal shutdown handler, tray service, Tokio watcher runtime, and OpenRGB shutdown hook.
+- `src/instance.rs` — Per-user single-instance file lock (`File::try_lock`) and Unix socket IPC listener (forwards `SHOW` from subsequent launches to focus the existing window).
 - `src/openrgb.rs` — Persistent OpenRGB SDK TCP client (`127.0.0.1:6742`, configurable via `OPENRGB_HOST` / `OPENRGB_PORT`) with automatic managed `openrgb --server` fallback and CLI fallback.
 - `src/watcher.rs` — Background D-Bus (`ScreenSaver`, `systemd-logind`), `/proc` process, idle, and time-of-day watchers with trigger deduplication and `spawn_blocking` execution.
 - `src/wallpaper.rs` — Desktop wallpaper detection (Waywallen / Wallpaper Engine, KDE Plasma, GNOME, Hyprland, XFCE, Cinnamon, MATE, `feh`, `nitrogen`, `OPENRGB_WALLPAPER`) and deterministic K-means RGB palette extraction.

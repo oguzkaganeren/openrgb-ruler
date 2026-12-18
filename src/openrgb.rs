@@ -117,10 +117,10 @@ pub fn is_available() -> bool {
             return true;
         }
     }
-    if has_openrgb_binary() {
+    let (host, port) = server_host_port();
+    if is_local_host(&host) && has_openrgb_binary() {
         return true;
     }
-    let (host, port) = server_host_port();
     connect_tcp(&host, port, Duration::from_millis(80)).is_ok()
 }
 
