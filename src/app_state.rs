@@ -164,6 +164,55 @@ pub fn generate_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+pub fn list_groups(state: &SharedRules) -> Vec<String> {
+    let rules = read_lock(state);
+    let mut groups: Vec<String> = rules
+        .iter()
+        .filter_map(|r| r.group.as_deref())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// Pure helper to toggle rules belonging to `target_group` on and other named groups off.
+/// Global rules (`group: None`) are left untouched. Returns `(enabled_in_target, changed)`.
+fn apply_group_activation(rules: &mut [Rule], target_group: &str) -> (usize, bool) {
+    let target = target_group.trim();
+    if target.is_empty() {
+        return (0, false);
+    }
+    let mut enabled_count = 0usize;
+    let mut changed = false;
+    for rule in rules.iter_mut() {
+        let Some(ref g) = rule.group else {
+            continue;
+        };
+        let g_trimmed = g.trim();
+        if g_trimmed.is_empty() {
+            continue;
+        }
+        let should_enable = g_trimmed.eq_ignore_ascii_case(target);
+        if should_enable {
+            enabled_count += 1;
+        }
+        if rule.enabled != should_enable {
+            rule.enabled = should_enable;
+            changed = true;
+        }
+    }
+    (enabled_count, changed)
+}
+
+/// Enable all rules belonging to `target_group` and pause rules belonging to any other named group.
+/// Rules with `group: None` (global rules) are left untouched.
+pub fn activate_group(state: &SharedRules, target_group: &str) -> Result<usize, String> {
+    mutate_and_save(state, |rules| apply_group_activation(rules, target_group))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +232,7 @@ mod tests {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         };
         let mut existing = vec![make("same-id", "First")];
         let payload = serde_json::to_string(&vec![make("same-id", "Imported")]).unwrap();
@@ -196,5 +246,35 @@ mod tests {
         assert_eq!(n2, 1);
         assert_eq!(existing.len(), 1);
         assert_eq!(existing[0].name, "Imported");
+    }
+
+    #[test]
+    fn activate_group_toggles_only_named_groups() {
+        let make = |id: &str, group: Option<&str>, enabled: bool| Rule {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            triggers: vec![Trigger::SystemLock],
+            action: RgbAction::TurnOff,
+            device_target: DeviceTarget::All,
+            conditions: vec![],
+            stop_on_match: false,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: 0,
+            group: group.map(ToString::to_string),
+        };
+        let mut rules = vec![
+            make("global", None, true),
+            make("work-1", Some("Work"), true),
+            make("game-1", Some("Gaming"), false),
+        ];
+
+        let (count, changed) = apply_group_activation(&mut rules, "gaming");
+        assert_eq!(count, 1);
+        assert!(changed);
+        assert!(rules[0].enabled, "global rule must remain untouched");
+        assert!(!rules[1].enabled, "other group should be paused");
+        assert!(rules[2].enabled, "target group should be enabled");
     }
 }

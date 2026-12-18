@@ -306,6 +306,9 @@ pub struct Rule {
     /// Minimum interval in seconds before this rule may fire again automatically.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cooldown_secs: u64,
+    /// Optional rule set / group name (e.g. `"Gaming"`, `"Work"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Raw deserialization helper — supports old single-`trigger` format and new `triggers` array.
@@ -330,6 +333,8 @@ struct RuleRaw {
     delay_secs: u64,
     #[serde(default)]
     cooldown_secs: u64,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 impl From<RuleRaw> for Rule {
@@ -351,6 +356,10 @@ impl From<RuleRaw> for Rule {
             run_on_startup: raw.run_on_startup,
             delay_secs: raw.delay_secs,
             cooldown_secs: raw.cooldown_secs,
+            group: raw
+                .group
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty()),
         }
     }
 }
@@ -932,6 +941,7 @@ mod tests {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         };
         let encoded = serde_json::to_string(&rule).expect("serialize wallpaper rule");
         let decoded: Rule = serde_json::from_str(&encoded).expect("deserialize wallpaper rule");

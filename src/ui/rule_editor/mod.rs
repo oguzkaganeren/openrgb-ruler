@@ -173,6 +173,7 @@ pub struct RuleEditorView {
     run_on_startup: bool,
     delay_input: Entity<InputState>,
     cooldown_input: Entity<InputState>,
+    group_input: Entity<InputState>,
     advanced_open: bool,
 
     error_message: Option<String>,
@@ -400,6 +401,10 @@ impl RuleEditorView {
         let initial_run_on_startup = existing.as_ref().is_some_and(|r| r.run_on_startup);
         let initial_delay = existing.as_ref().map(|r| r.delay_secs).unwrap_or(0);
         let initial_cooldown = existing.as_ref().map(|r| r.cooldown_secs).unwrap_or(0);
+        let initial_group = existing
+            .as_ref()
+            .and_then(|r| r.group.clone())
+            .unwrap_or_default();
         let has_advanced = !initial_conditions.is_empty()
             || initial_stop_on_match
             || initial_run_on_startup
@@ -471,6 +476,11 @@ impl RuleEditorView {
             InputState::new(window, cx)
                 .placeholder("0")
                 .default_value(initial_cooldown.to_string())
+        });
+        let group_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. Gaming, Work")
+                .default_value(initial_group)
         });
         let idle_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -619,6 +629,7 @@ impl RuleEditorView {
             run_on_startup: initial_run_on_startup,
             delay_input,
             cooldown_input,
+            group_input,
             advanced_open: has_advanced,
             error_message: None,
             info_message: None,
@@ -1311,6 +1322,10 @@ impl RuleEditorView {
             run_on_startup: self.run_on_startup,
             delay_secs,
             cooldown_secs,
+            group: {
+                let g = self.group_input.read(cx).value().trim().to_string();
+                if g.is_empty() { None } else { Some(g) }
+            },
         };
 
         let rules_handle = self.store.read(cx).rules.clone();

@@ -276,6 +276,23 @@ impl RuleEditorView {
                             )
                             .child(div().w(px(76.)).child(Input::new(&self.cooldown_input).small())),
                     ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Rule group (optional):"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .max_w(px(220.))
+                            .child(Input::new(&self.group_input).small()),
+                    ),
             ),
             )
     }

@@ -1793,6 +1793,7 @@ mod tests {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: cooldown,
+            group: None,
         };
 
         let now = Instant::now();

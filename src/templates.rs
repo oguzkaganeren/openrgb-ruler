@@ -61,6 +61,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         },
         "idle-dim" => Rule {
             id,
@@ -78,6 +79,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 5,
+            group: None,
         },
         "night-mode" => Rule {
             id,
@@ -98,6 +100,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: true,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         },
         "battery-low" => Rule {
             id,
@@ -116,6 +119,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 60,
+            group: None,
         },
         "wallpaper-flow" => Rule {
             id,
@@ -134,6 +138,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: true,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         },
         "dark-theme-sync" => Rule {
             id,
@@ -151,6 +156,7 @@ pub fn build_template_rule(template_id: &str) -> Option<Rule> {
             run_on_startup: false,
             delay_secs: 0,
             cooldown_secs: 0,
+            group: None,
         },
         _ => return None,
     };

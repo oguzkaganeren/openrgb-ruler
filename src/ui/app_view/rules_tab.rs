@@ -159,6 +159,8 @@ impl AppView {
 
         let store_for_menu = self.store.clone();
         let store_for_templates = self.store.clone();
+        let store_for_groups = self.store.clone();
+        let rule_groups = app_state::list_groups(&self.store.read(cx).rules);
         let has_rules = total_count > 0;
         let kpi_surface = if p.is_dark {
             p.surface.opacity(0.86)
@@ -229,6 +231,55 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .when(!rule_groups.is_empty(), |this| {
+                                this.child(
+                                    Button::new("rules-groups-btn")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Folder)
+                                        .label("Groups")
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopRight,
+                                            move |mut menu, _, _| {
+                                                for g in &rule_groups {
+                                                    let s_grp = store_for_groups.clone();
+                                                    let g_name = g.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(format!(
+                                                            "Activate: {g_name}"
+                                                        ))
+                                                        .icon(IconName::Play)
+                                                        .on_click(move |_, window, cx| {
+                                                            let handle =
+                                                                s_grp.read(cx).rules.clone();
+                                                            match app_state::activate_group(
+                                                                &handle, &g_name,
+                                                            ) {
+                                                                Ok(n) => {
+                                                                    s_grp.update(cx, |_, cx| {
+                                                                        cx.notify()
+                                                                    });
+                                                                    push_toast(
+                                                                        window,
+                                                                        format!(
+                                                                            "Activated group \"{g_name}\" ({n} rule(s))"
+                                                                        ),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Err(e) => {
+                                                                    push_toast(window, e, true, cx)
+                                                                }
+                                                            }
+                                                        }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                )
+                            })
                             .child(
                                 Button::new("rules-templates-btn")
                                     .outline()
