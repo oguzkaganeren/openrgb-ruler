@@ -3,7 +3,9 @@ mod autostart;
 mod config;
 mod instance;
 mod model;
+mod notify;
 mod openrgb;
+mod templates;
 mod tray;
 mod ui;
 mod util;
@@ -234,6 +236,7 @@ fn main() -> ExitCode {
     let settings = config::load_settings();
     openrgb::configure_endpoint(settings.openrgb_host.clone(), settings.openrgb_port);
     watcher::configure_poll_intervals(settings.process_poll_ms, settings.wallpaper_poll_ms);
+    notify::set_enabled(settings.desktop_notifications);
 
     if let Some(code) = try_handle_cli(&settings) {
         return code;

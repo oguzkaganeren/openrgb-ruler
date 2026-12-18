@@ -158,6 +158,7 @@ impl AppView {
         };
 
         let store_for_menu = self.store.clone();
+        let store_for_templates = self.store.clone();
         let has_rules = total_count > 0;
         let kpi_surface = if p.is_dark {
             p.surface.opacity(0.86)
@@ -228,6 +229,58 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .child(
+                                Button::new("rules-templates-btn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::LayoutDashboard)
+                                    .label("Templates")
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |mut menu, _, _| {
+                                            for tpl in crate::templates::RULE_TEMPLATES {
+                                                let s_add = store_for_templates.clone();
+                                                let tpl_id = tpl.id;
+                                                let tpl_name = tpl.name;
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(tpl_name)
+                                                        .icon(IconName::Plus)
+                                                        .on_click(move |_, window, cx| {
+                                                            let Some(rule) =
+                                                                crate::templates::build_template_rule(
+                                                                    tpl_id,
+                                                                )
+                                                            else {
+                                                                return;
+                                                            };
+                                                            let handle =
+                                                                s_add.read(cx).rules.clone();
+                                                            match app_state::add_rule(&handle, rule)
+                                                            {
+                                                                Ok(()) => {
+                                                                    s_add.update(cx, |_, cx| {
+                                                                        cx.notify()
+                                                                    });
+                                                                    push_toast(
+                                                                        window,
+                                                                        format!(
+                                                                            "Added template: {tpl_name}"
+                                                                        ),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Err(e) => {
+                                                                    push_toast(window, e, true, cx)
+                                                                }
+                                                            }
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                             .child(
                                 Button::new("rules-more-btn")
                                     .outline()

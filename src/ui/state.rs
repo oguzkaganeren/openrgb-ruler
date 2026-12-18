@@ -334,6 +334,7 @@ pub fn save_settings_async(store: Entity<AppStore>, next: AppSettings, cx: &mut 
     let port = next.openrgb_port;
     let proc_ms = next.process_poll_ms;
     let wp_ms = next.wallpaper_poll_ms;
+    let notifications = next.desktop_notifications;
     store.update(cx, |s, cx| {
         s.settings = next.clone();
         cx.notify();
@@ -342,6 +343,7 @@ pub fn save_settings_async(store: Entity<AppStore>, next: AppSettings, cx: &mut 
     store.read(cx).sync_tray(visible, cx);
 
     watcher::configure_poll_intervals(proc_ms, wp_ms);
+    crate::notify::set_enabled(notifications);
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .spawn(async move {

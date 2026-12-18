@@ -289,6 +289,7 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
     tokio::spawn(process_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(time_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(wallpaper_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(temperature_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(reconcile_on_startup(rules, event_tx));
 }
 
@@ -412,6 +413,21 @@ async fn run_matched_rule(
         }
     };
     let timestamp = Local::now().format("%H:%M:%S").to_string();
+    let notify_summary = if error.is_some() {
+        format!("Rule failed: {name}")
+    } else {
+        format!("Rule fired: {name}")
+    };
+    let notify_body = match error {
+        Some(ref err) => format!("{trigger_label} → {err}"),
+        None => format!("{trigger_label} → {action_label}"),
+    };
+    let is_err = error.is_some();
+    tokio::spawn(crate::notify::send_if_enabled(
+        notify_summary,
+        notify_body,
+        is_err,
+    ));
     let _ = event_tx.send(WatcherEvent::RuleFired {
         rule_name: name,
         trigger_label,
@@ -637,6 +653,10 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         (Trigger::PowerAc, Trigger::PowerAc) => true,
         (Trigger::PowerBattery, Trigger::PowerBattery) => true,
         (Trigger::BatteryLow { threshold: a }, Trigger::BatteryLow { threshold: b }) => a == b,
+        (
+            Trigger::TemperatureAbove { threshold_c: a },
+            Trigger::TemperatureAbove { threshold_c: b },
+        ) => a == b,
         (Trigger::ThemeDark, Trigger::ThemeDark) => true,
         (Trigger::ThemeLight, Trigger::ThemeLight) => true,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
@@ -1377,6 +1397,100 @@ pub fn get_running_processes() -> HashSet<String> {
     names
 }
 
+/// Read the highest plausible sensor temperature (°C) under `hwmon_root` (typically `/sys/class/hwmon`).
+/// Ignores malformed values or implausible spikes outside `0..=150°C`.
+fn read_max_hwmon_temp_c(hwmon_root: &std::path::Path) -> Option<u8> {
+    let entries = std::fs::read_dir(hwmon_root).ok()?;
+    let mut max_c: Option<u8> = None;
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name_str = name.to_string_lossy();
+            if !(name_str.starts_with("temp") && name_str.ends_with("_input")) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let Ok(milli_c) = raw.trim().parse::<i64>() else {
+                continue;
+            };
+            let deg_c = milli_c / 1000;
+            if (0..=150).contains(&deg_c) {
+                let c = deg_c as u8;
+                max_c = Some(max_c.map_or(c, |prev| prev.max(c)));
+            }
+        }
+    }
+
+    max_c
+}
+
+/// Collect unique `TemperatureAbove` thresholds configured on currently enabled rules.
+fn active_temp_thresholds(rules: &RwLock<Vec<Rule>>) -> Vec<u8> {
+    let guard = rules.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for rule in guard.iter().filter(|r| r.enabled) {
+        for trigger in &rule.triggers {
+            if let Trigger::TemperatureAbove { threshold_c } = *trigger
+                && !out.contains(&threshold_c)
+            {
+                out.push(threshold_c);
+            }
+        }
+    }
+    out
+}
+
+async fn temperature_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut triggered: HashSet<u8> = HashSet::new();
+
+    loop {
+        interval.tick().await;
+        let thresholds = active_temp_thresholds(&rules);
+        if thresholds.is_empty() {
+            triggered.clear();
+            continue;
+        }
+        let max_temp = tokio::task::spawn_blocking(|| {
+            read_max_hwmon_temp_c(std::path::Path::new("/sys/class/hwmon"))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(temp_c) = max_temp else {
+            continue;
+        };
+
+        // Prune thresholds that are no longer configured.
+        triggered.retain(|t| thresholds.contains(t));
+
+        for threshold_c in thresholds {
+            if temp_c >= threshold_c {
+                if triggered.insert(threshold_c) {
+                    evaluate_trigger(
+                        &Trigger::TemperatureAbove { threshold_c },
+                        &rules,
+                        &event_tx,
+                    )
+                    .await;
+                }
+            } else if temp_c <= threshold_c.saturating_sub(3) {
+                triggered.remove(&threshold_c);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1534,5 +1648,27 @@ mod tests {
         let m2 = select_matching_rules(&rules, &Trigger::SystemLock, 23 * 60, false, None, now, &last2);
         let ids2: Vec<&str> = m2.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids2, vec!["r2"]);
+    }
+
+    #[test]
+    fn read_max_hwmon_temp_c_picks_highest_plausible_sensor() {
+        let base = std::env::temp_dir().join(format!(
+            "openrgb_ruler_hwmon_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let h0 = base.join("hwmon0");
+        let h1 = base.join("hwmon1");
+        std::fs::create_dir_all(&h0).unwrap();
+        std::fs::create_dir_all(&h1).unwrap();
+
+        std::fs::write(h0.join("temp1_input"), "45000\n").unwrap();
+        std::fs::write(h0.join("temp2_input"), "invalid\n").unwrap();
+        std::fs::write(h0.join("fan1_input"), "1200\n").unwrap();
+        std::fs::write(h1.join("temp1_input"), "78500\n").unwrap();
+        std::fs::write(h1.join("temp3_input"), "999000\n").unwrap(); // implausible spike ignored
+
+        assert_eq!(read_max_hwmon_temp_c(&base), Some(78));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

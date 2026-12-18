@@ -5,26 +5,58 @@ impl AppView {
         let p = self.palette(cx);
         let all_entries = self.store.read(cx).activity.clone();
         let total = all_entries.len();
+        let error_count = all_entries.iter().filter(|e| e.error.is_some()).count();
+        let ok_count = total.saturating_sub(error_count);
         let has_entries = total > 0;
         let query = self.search_query.trim().to_lowercase();
+        let act_filter = self.activity_filter;
 
-        let entries: Vec<_> = if query.is_empty() {
-            all_entries
-        } else {
-            all_entries
-                .into_iter()
-                .filter(|e| {
-                    format!(
-                        "{} {} {} {}",
-                        e.rule_name,
-                        e.trigger_label,
-                        e.action_label,
-                        e.error.as_deref().unwrap_or("")
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-                })
-                .collect()
+        let entries: Vec<_> = all_entries
+            .into_iter()
+            .filter(|e| match act_filter {
+                ActivityFilter::All => true,
+                ActivityFilter::Ok => e.error.is_none(),
+                ActivityFilter::Errors => e.error.is_some(),
+            })
+            .filter(|e| {
+                if query.is_empty() {
+                    return true;
+                }
+                format!(
+                    "{} {} {} {}",
+                    e.rule_name,
+                    e.trigger_label,
+                    e.action_label,
+                    e.error.as_deref().unwrap_or("")
+                )
+                .to_lowercase()
+                .contains(&query)
+            })
+            .collect();
+
+        let filter_tab = |id: &'static str, label: String, target: ActivityFilter| {
+            let active = act_filter == target;
+            v_flex()
+                .id(id)
+                .cursor_pointer()
+                .gap_2()
+                .px_1()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.activity_filter = target;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_medium()
+                        .text_color(if active { p.text } else { p.text_muted })
+                        .child(label),
+                )
+                .child(div().h(px(2.)).w_full().rounded_full().bg(if active {
+                    p.accent
+                } else {
+                    gpui_kit::transparent_black()
+                }))
         };
 
         v_flex()
@@ -67,10 +99,34 @@ impl AppView {
                             .disabled(!has_entries)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.store.update(cx, |s, cx| s.clear_activity(cx));
+                                this.activity_filter = ActivityFilter::All;
                                 push_toast(window, "Activity log cleared", false, cx);
                             })),
                     ),
             )
+            .when(has_entries, |this| {
+                this.child(
+                    h_flex()
+                        .gap_5()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(filter_tab(
+                            "act-filter-all",
+                            format!("All ({total})"),
+                            ActivityFilter::All,
+                        ))
+                        .child(filter_tab(
+                            "act-filter-ok",
+                            format!("OK ({ok_count})"),
+                            ActivityFilter::Ok,
+                        ))
+                        .child(filter_tab(
+                            "act-filter-err",
+                            format!("Errors ({error_count})"),
+                            ActivityFilter::Errors,
+                        )),
+                )
+            })
             .child(if !has_entries {
                 div()
                     .flex_1()
@@ -96,7 +152,11 @@ impl AppView {
                     .text_xs()
                     .text_color(p.text_muted)
                     .py_6()
-                    .child("No events match your search.")
+                    .child(if query.is_empty() {
+                        "No events in this filter."
+                    } else {
+                        "No events match your search."
+                    })
                     .into_any_element()
             } else {
                 // Kopuz Library-style clean columnar table

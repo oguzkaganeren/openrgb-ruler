@@ -59,6 +59,8 @@ pub struct AppSettings {
     pub process_poll_ms: u64,
     #[serde(default = "default_wallpaper_poll_ms")]
     pub wallpaper_poll_ms: u64,
+    #[serde(default)]
+    pub desktop_notifications: bool,
 }
 
 impl Default for AppSettings {
@@ -73,6 +75,7 @@ impl Default for AppSettings {
             flow_fps: default_flow_fps(),
             process_poll_ms: default_process_poll_ms(),
             wallpaper_poll_ms: default_wallpaper_poll_ms(),
+            desktop_notifications: false,
         }
     }
 }

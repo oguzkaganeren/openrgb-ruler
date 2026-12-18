@@ -64,6 +64,7 @@ const TRIGGER_POWER_THEME: &[(usize, &str)] = &[
     (12, "Battery Low"),
     (13, "Dark Theme"),
     (14, "Light Theme"),
+    (15, "Temp Above"),
 ];
 
 const ACTION_TYPES: &[(usize, &str)] = &[
@@ -123,6 +124,7 @@ pub struct RuleEditorView {
     process_input: Entity<InputState>,
     idle_input: Entity<InputState>,
     battery_input: Entity<InputState>,
+    temp_input: Entity<InputState>,
     time_input: Entity<InputState>,
     color_picker: Entity<ColorPickerState>,
     brightness_slider: Entity<SliderState>,
@@ -476,6 +478,11 @@ impl RuleEditorView {
                 .placeholder("20")
                 .default_value("20")
         });
+        let temp_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("80")
+                .default_value("80")
+        });
         let transition_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("0")
@@ -568,6 +575,7 @@ impl RuleEditorView {
             process_input,
             idle_input,
             battery_input,
+            temp_input,
             time_input,
             color_picker,
             brightness_slider,
@@ -813,6 +821,22 @@ impl RuleEditorView {
             }
             13 => Trigger::ThemeDark,
             14 => Trigger::ThemeLight,
+            15 => {
+                let raw = self.temp_input.read(cx).value().to_string();
+                let Ok(threshold_c) = raw.trim().parse::<u8>() else {
+                    self.error_message =
+                        Some("Temperature threshold must be between 30 and 120°C.".into());
+                    cx.notify();
+                    return;
+                };
+                if !(30..=120).contains(&threshold_c) {
+                    self.error_message =
+                        Some("Temperature threshold must be between 30 and 120°C.".into());
+                    cx.notify();
+                    return;
+                }
+                Trigger::TemperatureAbove { threshold_c }
+            }
             _ => return,
         };
 

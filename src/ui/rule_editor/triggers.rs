@@ -218,6 +218,20 @@ impl RuleEditorView {
                         .child(div().w(px(76.)).child(Input::new(&self.battery_input).small())),
                 )
             })
+            .when(self.selected_trigger_type == 15, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Fire when max hwmon temp reaches (°C):"),
+                        )
+                        .child(div().w(px(76.)).child(Input::new(&self.temp_input).small())),
+                )
+            })
             .when(self.selected_trigger_type == 4, |this| {
                 this.child(
                     v_flex()

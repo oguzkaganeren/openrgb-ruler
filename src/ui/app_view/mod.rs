@@ -59,10 +59,18 @@ enum RuleFilter {
     Paused,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivityFilter {
+    All,
+    Ok,
+    Errors,
+}
+
 pub struct AppView {
     store: Entity<AppStore>,
     active_tab: ActiveTab,
     filter: RuleFilter,
+    activity_filter: ActivityFilter,
     rules_grid: bool,
     search_input: Entity<InputState>,
     search_query: String,
@@ -150,6 +158,7 @@ impl AppView {
             store,
             active_tab: ActiveTab::Rules,
             filter: RuleFilter::All,
+            activity_filter: ActivityFilter::All,
             rules_grid: false,
             search_input,
             search_query: String::new(),

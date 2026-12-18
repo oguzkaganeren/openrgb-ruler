@@ -44,6 +44,10 @@ fn default_battery_threshold() -> u8 {
     20
 }
 
+fn default_temp_threshold() -> u8 {
+    80
+}
+
 fn is_default_match_mode(m: &ProcessMatchMode) -> bool {
     *m == ProcessMatchMode::Exact
 }
@@ -390,6 +394,11 @@ pub enum Trigger {
     ThemeDark,
     /// Fired when the desktop color scheme switches to light (`org.freedesktop.portal.Settings`).
     ThemeLight,
+    /// Fired when the highest detected `/sys/class/hwmon` temperature reaches or exceeds `threshold_c` (°C).
+    TemperatureAbove {
+        #[serde(default = "default_temp_threshold")]
+        threshold_c: u8,
+    },
 }
 
 impl Trigger {
@@ -449,6 +458,7 @@ impl Trigger {
             Trigger::BatteryLow { threshold } => format!("Battery Low (≤{threshold}%)"),
             Trigger::ThemeDark => "System Theme: Dark".to_string(),
             Trigger::ThemeLight => "System Theme: Light".to_string(),
+            Trigger::TemperatureAbove { threshold_c } => format!("Temp ≥ {threshold_c}°C"),
         }
     }
 }
@@ -952,6 +962,10 @@ mod tests {
         assert_eq!(flash.summary(), "Flash #EF4444 · 3× (500ms)");
 
         assert_eq!(Trigger::BatteryLow { threshold: 15 }.label(), "Battery Low (≤15%)");
+        assert_eq!(
+            Trigger::TemperatureAbove { threshold_c: 82 }.label(),
+            "Temp ≥ 82°C"
+        );
     }
 
     #[test]

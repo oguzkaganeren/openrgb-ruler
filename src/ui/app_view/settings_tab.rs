@@ -285,6 +285,66 @@ impl AppView {
                                                     .child(Tab::new().label("Dark"))
                                                     .child(Tab::new().label("Light")),
                                             ),
+                                    )
+                                    .child(Separator::horizontal())
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_medium()
+                                                            .text_color(p.text)
+                                                            .child("Desktop notifications"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("Notify via D-Bus when rules fire or fail"),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("notifications-switch")
+                                                    .small()
+                                                    .checked(
+                                                        self.store
+                                                            .read(cx)
+                                                            .settings
+                                                            .desktop_notifications,
+                                                    )
+                                                    .on_change(cx.listener(
+                                                        |this, checked: &bool, window, cx| {
+                                                            let mut s = this
+                                                                .store
+                                                                .read(cx)
+                                                                .settings
+                                                                .clone();
+                                                            s.desktop_notifications = *checked;
+                                                            save_settings_async(
+                                                                this.store.clone(),
+                                                                s,
+                                                                cx,
+                                                            );
+                                                            push_toast(
+                                                                window,
+                                                                if *checked {
+                                                                    "Desktop notifications enabled"
+                                                                } else {
+                                                                    "Desktop notifications disabled"
+                                                                },
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     )
