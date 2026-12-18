@@ -160,6 +160,26 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         });
     }
 
+    if let Some(group_name) = flag_val("--group") {
+        if instance::send_command(&format!("GROUP {group_name}")).is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let (rules, warn) = new_shared_rules();
+        if let Some(w) = warn {
+            eprintln!("Warning: {w}");
+        }
+        return Some(match app_state::activate_group(&rules, &group_name) {
+            Ok(n) => {
+                println!("Activated group \"{group_name}\" ({n} rule(s)).");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
     if let Some(hex_raw) = flag_val("--color") {
         let Some(hex) = normalize_hex(&hex_raw) else {
             eprintln!("Error: invalid hex color \"{hex_raw}\"");

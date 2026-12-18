@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **OpenRGB Ruler** are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Rule Templates** (`src/templates.rs`): One-click presets in the Rules tab (`Lock Screen Off`, `Idle Dim (5m)`, `Night Warmth (22:00)`, `Battery Low Alert`, `Wallpaper Flow`, `Dark Theme Calm`).
+- **Rule Groups & Switcher**: Optional `group` field on rules (backward compatible with existing `rules.json`), `Groups` quick-switcher dropdown in the Rules tab, and `--group <name>` CLI / IPC command for desktop shortcut switching.
+- **System Temperature Trigger**: `TemperatureAbove` trigger reading `/sys/class/hwmon` via `spawn_blocking` with 3°C hysteresis to prevent rapid re-firing.
+- **Media & Camera Triggers**: `MediaPlaying` / `MediaPaused` via MPRIS D-Bus and `CameraActive` / `CameraInactive` ("On Air") via `/proc/<pid>/fd` scanning — polled only when enabled rules use them.
+- **Desktop Notifications** (`src/notify.rs`): Optional `org.freedesktop.Notifications` alerts on rule fires and OpenRGB errors, controlled in Settings (`desktop_notifications`).
+- **Activity Log Filtering**: Segmented `All` / `OK` / `Errors` status filter tabs alongside live search in the Activity tab.
+
+## [3.1.0] - Previous Release
+- Desktop wallpaper and Waywallen RGB color sync with smooth Color Flow transitions.
+- Per-zone RGB color control, zone targeting, and inline zone resizing.
+- Persistent OpenRGB SDK TCP client with managed `openrgb --server` fallback.
+- Single-instance lock, POSIX signal shutdown, resilient D-Bus watchers, and modularized UI/SDK architecture.

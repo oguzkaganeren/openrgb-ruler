@@ -79,6 +79,11 @@ impl InstanceGuard {
                                 if !name.is_empty() {
                                     let _ = tray_tx.send(TrayCmd::RunRule(name.to_string()));
                                 }
+                            } else if let Some(grp) = other.strip_prefix("GROUP ") {
+                                let name = grp.trim();
+                                if !name.is_empty() {
+                                    let _ = tray_tx.send(TrayCmd::ActivateGroup(name.to_string()));
+                                }
                             } else if let Some(prof) = other.strip_prefix("PROFILE ") {
                                 let name = prof.trim();
                                 if !name.is_empty() {

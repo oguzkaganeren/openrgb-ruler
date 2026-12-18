@@ -247,6 +247,20 @@ pub fn run_app(
                                     log::warn!("IPC rule not found: {query}");
                                 }
                             }
+                            TrayCmd::ActivateGroup(group) => {
+                                let handle = store_c.read(cx).rules.clone();
+                                match app_state::activate_group(&handle, &group) {
+                                    Ok(n) => {
+                                        log::info!(
+                                            "Activated group \"{group}\" ({n} rule(s))"
+                                        );
+                                        store_c.update(cx, |_, cx| cx.notify());
+                                    }
+                                    Err(e) => {
+                                        log::error!("Failed to activate group \"{group}\": {e}");
+                                    }
+                                }
+                            }
                             TrayCmd::LoadProfile(name) => {
                                 let active_win = cx.windows().into_iter().next();
                                 execute_action_async(

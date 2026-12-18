@@ -29,6 +29,10 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
   - System suspend / resume (`PrepareForSleep`)
   - Time of day (`HH:MM` with weekday selection)
   - Desktop wallpaper changed (Waywallen / Wallpaper Engine, KDE Plasma, GNOME, Hyprland `swww`/`hyprpaper`, XFCE, Cinnamon, MATE, `feh`, `nitrogen`, or `OPENRGB_WALLPAPER`)
+  - Hardware temperature above threshold (`/sys/class/hwmon`, with 3°C hysteresis)
+  - Media playback state (`MPRIS` Playing / Paused)
+  - Camera active / inactive ("On Air" via `/dev/video*`)
+- **Rule Templates, Groups & Activity Filtering** — one-click preset templates, optional rule groups (`Gaming`, `Work`, etc.) switchable from UI or `--group`, optional D-Bus desktop notifications, and `All` / `OK` / `Errors` filtering in the Activity tab
 - **Multiple RGB actions**:
   - Turn off LEDs
   - Set solid color + brightness scaling
@@ -67,6 +71,7 @@ cargo build --release
 
 # Trigger actions via CLI (forwards to the running instance, or executes directly)
 ./target/release/openrgb-ruler --run-rule "Gaming"
+./target/release/openrgb-ruler --group "Work"
 ./target/release/openrgb-ruler --profile "Night"
 ./target/release/openrgb-ruler --color 06B6D4 --brightness 80
 ./target/release/openrgb-ruler --sync-wallpaper
