@@ -399,6 +399,14 @@ pub enum Trigger {
         #[serde(default = "default_temp_threshold")]
         threshold_c: u8,
     },
+    /// Fired when an MPRIS media player begins playing.
+    MediaPlaying,
+    /// Fired when all MPRIS media players pause or stop.
+    MediaPaused,
+    /// Fired when any process opens a `/dev/video*` capture device (meeting/streaming).
+    CameraActive,
+    /// Fired when all `/dev/video*` capture devices are closed.
+    CameraInactive,
 }
 
 impl Trigger {
@@ -459,6 +467,10 @@ impl Trigger {
             Trigger::ThemeDark => "System Theme: Dark".to_string(),
             Trigger::ThemeLight => "System Theme: Light".to_string(),
             Trigger::TemperatureAbove { threshold_c } => format!("Temp ≥ {threshold_c}°C"),
+            Trigger::MediaPlaying => "Media Playing".to_string(),
+            Trigger::MediaPaused => "Media Paused / Stopped".to_string(),
+            Trigger::CameraActive => "Camera Active (On Air)".to_string(),
+            Trigger::CameraInactive => "Camera Inactive".to_string(),
         }
     }
 }
@@ -966,6 +978,8 @@ mod tests {
             Trigger::TemperatureAbove { threshold_c: 82 }.label(),
             "Temp ≥ 82°C"
         );
+        assert_eq!(Trigger::MediaPlaying.label(), "Media Playing");
+        assert_eq!(Trigger::CameraActive.label(), "Camera Active (On Air)");
     }
 
     #[test]

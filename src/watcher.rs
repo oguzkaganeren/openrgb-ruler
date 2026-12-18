@@ -101,6 +101,10 @@ fn should_dedup(event: &Trigger) -> bool {
             | Trigger::PowerBattery
             | Trigger::ThemeDark
             | Trigger::ThemeLight
+            | Trigger::MediaPlaying
+            | Trigger::MediaPaused
+            | Trigger::CameraActive
+            | Trigger::CameraInactive
     )
 }
 
@@ -290,6 +294,8 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
     tokio::spawn(time_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(wallpaper_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(temperature_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(media_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(camera_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(reconcile_on_startup(rules, event_tx));
 }
 
@@ -659,6 +665,10 @@ fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
         ) => a == b,
         (Trigger::ThemeDark, Trigger::ThemeDark) => true,
         (Trigger::ThemeLight, Trigger::ThemeLight) => true,
+        (Trigger::MediaPlaying, Trigger::MediaPlaying) => true,
+        (Trigger::MediaPaused, Trigger::MediaPaused) => true,
+        (Trigger::CameraActive, Trigger::CameraActive) => true,
+        (Trigger::CameraInactive, Trigger::CameraInactive) => true,
         (Trigger::SessionIdle { seconds: a }, Trigger::SessionIdle { seconds: b }) => a == b,
         (
             Trigger::ProcessStart {
@@ -1491,6 +1501,162 @@ async fn temperature_watcher(
     }
 }
 
+fn has_enabled_trigger<F: Fn(&Trigger) -> bool>(rules: &RwLock<Vec<Rule>>, predicate: F) -> bool {
+    let guard = rules.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .filter(|r| r.enabled)
+        .flat_map(|r| r.triggers.iter())
+        .any(predicate)
+}
+
+fn is_video_device_path(target: &str) -> bool {
+    target
+        .strip_prefix("/dev/video")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn scan_camera_in_use(proc_root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path())
+                && is_video_device_path(&target.to_string_lossy())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn camera_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut was_active: Option<bool> = None;
+
+    loop {
+        interval.tick().await;
+        let needed = has_enabled_trigger(&rules, |t| {
+            matches!(t, Trigger::CameraActive | Trigger::CameraInactive)
+        });
+        if !needed {
+            was_active = None;
+            continue;
+        }
+        let active = tokio::task::spawn_blocking(|| {
+            scan_camera_in_use(std::path::Path::new("/proc"))
+        })
+        .await
+        .unwrap_or(false);
+
+        if let Some(prev) = was_active
+            && prev != active
+        {
+            let ev = if active {
+                Trigger::CameraActive
+            } else {
+                Trigger::CameraInactive
+            };
+            evaluate_trigger(&ev, &rules, &event_tx).await;
+        }
+        was_active = Some(active);
+    }
+}
+
+async fn is_any_mpris_playing(conn: &zbus::Connection) -> zbus::Result<bool> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let names = dbus.list_names().await?;
+    for name in names {
+        let s = name.as_str();
+        if !s.starts_with("org.mpris.MediaPlayer2.") {
+            continue;
+        }
+        let Ok(proxy) = zbus::Proxy::new(
+            conn,
+            name.clone(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .await
+        else {
+            continue;
+        };
+        if let Ok(status) = proxy.get_property::<String>("PlaybackStatus").await
+            && status == "Playing"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn media_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut conn: Option<zbus::Connection> = None;
+    let mut was_playing: Option<bool> = None;
+
+    loop {
+        interval.tick().await;
+        let needed = has_enabled_trigger(&rules, |t| {
+            matches!(t, Trigger::MediaPlaying | Trigger::MediaPaused)
+        });
+        if !needed {
+            was_playing = None;
+            continue;
+        }
+        if conn.is_none() {
+            match zbus::Connection::session().await {
+                Ok(c) => conn = Some(c),
+                Err(e) => {
+                    log::debug!("MPRIS session bus unavailable: {e}");
+                    continue;
+                }
+            }
+        }
+        let Some(ref c) = conn else { continue };
+        let playing = match is_any_mpris_playing(c).await {
+            Ok(p) => p,
+            Err(e) => {
+                log::debug!("MPRIS query failed: {e}");
+                conn = None;
+                continue;
+            }
+        };
+
+        if let Some(prev) = was_playing
+            && prev != playing
+        {
+            let ev = if playing {
+                Trigger::MediaPlaying
+            } else {
+                Trigger::MediaPaused
+            };
+            evaluate_trigger(&ev, &rules, &event_tx).await;
+        }
+        was_playing = Some(playing);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1670,5 +1836,14 @@ mod tests {
 
         assert_eq!(read_max_hwmon_temp_c(&base), Some(78));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn video_device_path_detection() {
+        assert!(is_video_device_path("/dev/video0"));
+        assert!(is_video_device_path("/dev/video12"));
+        assert!(!is_video_device_path("/dev/video"));
+        assert!(!is_video_device_path("/dev/video0 (deleted)"));
+        assert!(!is_video_device_path("/dev/null"));
     }
 }

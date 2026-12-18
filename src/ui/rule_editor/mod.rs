@@ -65,6 +65,10 @@ const TRIGGER_POWER_THEME: &[(usize, &str)] = &[
     (13, "Dark Theme"),
     (14, "Light Theme"),
     (15, "Temp Above"),
+    (16, "Media Playing"),
+    (17, "Media Paused"),
+    (18, "Camera On"),
+    (19, "Camera Off"),
 ];
 
 const ACTION_TYPES: &[(usize, &str)] = &[
@@ -837,6 +841,10 @@ impl RuleEditorView {
                 }
                 Trigger::TemperatureAbove { threshold_c }
             }
+            16 => Trigger::MediaPlaying,
+            17 => Trigger::MediaPaused,
+            18 => Trigger::CameraActive,
+            19 => Trigger::CameraInactive,
             _ => return,
         };
 
