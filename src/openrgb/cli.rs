@@ -285,7 +285,8 @@ pub(super) fn action_to_args(action: &RgbAction) -> Vec<String> {
         RgbAction::SetZoneColors { .. }
         | RgbAction::MatchWallpaper { .. }
         | RgbAction::RestorePrevious
-        | RgbAction::Flash { .. } => Vec::new(),
+        | RgbAction::Flash { .. }
+        | RgbAction::Breathe { .. } => Vec::new(),
         RgbAction::SetMode {
             mode_name,
             hex,

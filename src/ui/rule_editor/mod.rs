@@ -79,6 +79,7 @@ const ACTION_TYPES: &[(usize, &str)] = &[
     (4, "Profile"),
     (6, "Mode"),
     (7, "Flash"),
+    (8, "Breathe"),
     (5, "Restore"),
 ];
 
@@ -152,6 +153,7 @@ pub struct RuleEditorView {
     mode_speed_input: Entity<InputState>,
     flash_count_input: Entity<InputState>,
     flash_duration_input: Entity<InputState>,
+    breathe_period_input: Entity<InputState>,
     selected_profile: String,
     zone_rows: Vec<EditorZoneRow>,
     next_zone_row_id: usize,
@@ -381,6 +383,14 @@ impl RuleEditorView {
                 default_profile,
                 Vec::new(),
             ),
+            Some(RgbAction::Breathe { hex, percent, .. }) => (
+                8,
+                normalize_hex(hex).unwrap_or_else(|| "06B6D4".to_string()),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
         };
 
         let (specific_devices, selected_device_ids, selected_zone_targets) =
@@ -443,6 +453,10 @@ impl RuleEditorView {
                 }) => (*count, *duration_ms),
                 _ => (3u8, 600u32),
             };
+        let initial_breathe_period = match existing.as_ref().map(|r| &r.action) {
+            Some(RgbAction::Breathe { period_ms, .. }) => *period_ms,
+            _ => 2400u32,
+        };
 
         let name_input = cx.new(|cx| {
             let s = InputState::new(window, cx)
@@ -535,6 +549,11 @@ impl RuleEditorView {
                 .placeholder("600")
                 .default_value(initial_flash_duration.to_string())
         });
+        let breathe_period_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("2400")
+                .default_value(initial_breathe_period.to_string())
+        });
         let time_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("08:00")
@@ -611,6 +630,7 @@ impl RuleEditorView {
             mode_speed_input,
             flash_count_input,
             flash_duration_input,
+            breathe_period_input,
             selected_profile,
             zone_rows: Vec::new(),
             next_zone_row_id: 0,
@@ -1055,6 +1075,26 @@ impl RuleEditorView {
                     percent: self.brightness.clamp(1, 100),
                     count,
                     duration_ms,
+                })
+            }
+            8 => {
+                let hex = normalize_hex(&self.color_hex)
+                    .ok_or_else(|| "Select a valid #RRGGBB color.".to_string())?;
+                let period_ms = self
+                    .breathe_period_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (800..=15_000).contains(&v))
+                    .ok_or_else(|| {
+                        "Breathing period must be between 800 and 15000 ms.".to_string()
+                    })?;
+                Ok(RgbAction::Breathe {
+                    hex,
+                    percent: self.brightness.clamp(1, 100),
+                    period_ms,
                 })
             }
             _ => Err("Unknown action type selected.".into()),

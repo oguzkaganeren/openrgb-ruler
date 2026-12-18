@@ -12,6 +12,7 @@ All notable changes to **OpenRGB Ruler** are documented in this file.
 - **Desktop Notifications** (`src/notify.rs`): Optional `org.freedesktop.Notifications` alerts on rule fires and OpenRGB errors, controlled in Settings (`desktop_notifications`).
 - **Activity Log Filtering**: Segmented `All` / `OK` / `Errors` status filter tabs alongside live search in the Activity tab.
 - **Dry-Run Rule Simulator**: `Simulate` dropdown in the Rules tab evaluates any system trigger against current local time, lock state, cooldowns, and running processes (non-blocking via `background_executor()`) without touching LED hardware.
+- **Software Breathing Effect**: `RgbAction::Breathe { hex, percent, period_ms }` reuses the persistent SDK Color Flow worker to deliver smooth breathing pulses even on devices without hardware Breathing mode.
 
 ## [3.1.0] - Previous Release
 - Desktop wallpaper and Waywallen RGB color sync with smooth Color Flow transitions.

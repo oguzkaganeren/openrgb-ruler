@@ -941,6 +941,10 @@ impl AppView {
                 let c = hex_to_hsla(hex);
                 (c.opacity(0.22), IconName::Zap, c)
             }
+            RgbAction::Breathe { hex, .. } => {
+                let c = hex_to_hsla(hex);
+                (c.opacity(0.22), IconName::Activity, c)
+            }
             RgbAction::TurnOff => (p.surface_subtle, IconName::Power, p.text_muted),
         };
 

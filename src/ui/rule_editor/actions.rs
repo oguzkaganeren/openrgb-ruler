@@ -1014,6 +1014,50 @@ impl RuleEditorView {
                         ),
                 )
             })
+            .when(self.action_tab == 8, |this| {
+                this.child(
+                    v_flex()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(theme.radius_tokens().md)
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    ColorPicker::new(&self.color_picker)
+                                        .small()
+                                        .label(format!("#{}", self.color_hex)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Cycle (ms):"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(84.))
+                                                .child(Input::new(&self.breathe_period_input).small()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Smooth software-driven breathing pulse that works even on devices without hardware Breathing mode."),
+                        ),
+                )
+            })
     }
 
 }

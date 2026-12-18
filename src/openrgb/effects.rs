@@ -567,6 +567,41 @@ pub(super) fn render_flow_frame_sdk(
     Ok(())
 }
 
+pub(super) fn build_breathe_keyframes(rgb: (u8, u8, u8)) -> Vec<(u8, u8, u8)> {
+    // 4-step smooth sinusoidal pulse (low → mid → peak → mid) looping seamlessly.
+    let scale = |factor: f32| {
+        (
+            (rgb.0 as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (rgb.1 as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (rgb.2 as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    vec![scale(0.08), scale(0.50), rgb, scale(0.50)]
+}
+
+pub(super) fn start_breathe_effect(
+    hex: &str,
+    percent: u8,
+    period_ms: u32,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    let (r, g, b) = parse_hex_rgb(hex).ok_or_else(|| format!("Invalid hex color: {hex}"))?;
+    let peak_rgb = if percent >= 100 {
+        (r, g, b)
+    } else {
+        scale_rgb_brightness(r, g, b, percent)
+    };
+    let keyframes = build_breathe_keyframes(peak_rgb);
+    let step_ms = (period_ms.clamp(800, 15_000) / keyframes.len() as u32).max(200);
+    let fallback = RgbAction::SetColor {
+        hex: hex.to_string(),
+        percent,
+        transition_ms: 0,
+    };
+    start_keyframe_flow(keyframes, step_ms, 20, target, force_mode_update, fallback)
+}
+
 pub(super) fn start_wallpaper_flow(
     percent: u8,
     flow_speed_ms: u32,
@@ -576,11 +611,35 @@ pub(super) fn start_wallpaper_flow(
 ) -> Result<(), String> {
     let palette = wallpaper::current_wallpaper_palette()?;
     let keyframes = build_flow_keyframes(&palette, percent);
+    let fallback = RgbAction::MatchWallpaper {
+        mode: WallpaperColorMode::Palette,
+        percent,
+        flow_speed_ms,
+        flow_fps,
+    };
+    start_keyframe_flow(
+        keyframes,
+        flow_speed_ms,
+        flow_fps,
+        target,
+        force_mode_update,
+        fallback,
+    )
+}
+
+fn start_keyframe_flow(
+    keyframes: Vec<(u8, u8, u8)>,
+    flow_speed_ms: u32,
+    flow_fps: u8,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+    cli_fallback: RgbAction,
+) -> Result<(), String> {
     let my_gen = FLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let saved_sizes = config::load_zone_sizes();
     let fps = flow_fps.clamp(1, 60) as u64;
     let frame_interval = Duration::from_millis((1000 / fps).max(16));
-    let seconds_per_color = flow_speed_ms.clamp(500, 30_000) as f32 / 1000.0;
+    let seconds_per_color = flow_speed_ms.clamp(200, 30_000) as f32 / 1000.0;
 
     let slots = {
         let mut guard = backend()
@@ -601,17 +660,9 @@ pub(super) fn start_wallpaper_flow(
         match flow_res {
             Ok(slots) => slots,
             Err(BackendError::Unavailable(sdk_err)) if has_openrgb_binary() => {
-                // Fallback to static palette/vibrant via CLI when SDK is unavailable.
-                return execute_action_cli(
-                    &RgbAction::MatchWallpaper {
-                        mode: WallpaperColorMode::Palette,
-                        percent,
-                        flow_speed_ms,
-                        flow_fps,
-                    },
-                    target,
-                )
-                .map_err(|cli_err| format!("{cli_err} ({sdk_err})"));
+                // Fallback to static action via CLI when SDK is unavailable.
+                return execute_action_cli(&cli_fallback, target)
+                    .map_err(|cli_err| format!("{cli_err} ({sdk_err})"));
             }
             Err(err) => return Err(err.into_message()),
         }

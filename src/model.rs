@@ -40,6 +40,10 @@ fn default_flash_duration_ms() -> u32 {
     600
 }
 
+fn default_breathe_period_ms() -> u32 {
+    2400
+}
+
 fn default_battery_threshold() -> u8 {
     20
 }
@@ -604,6 +608,14 @@ pub enum RgbAction {
         #[serde(default = "default_flash_duration_ms")]
         duration_ms: u32,
     },
+    /// Smooth software-driven breathing/pulsing effect using the persistent SDK worker.
+    Breathe {
+        hex: String,
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        #[serde(default = "default_breathe_period_ms")]
+        period_ms: u32,
+    },
 }
 
 impl RgbAction {
@@ -683,6 +695,14 @@ impl RgbAction {
             } => {
                 let h = normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase());
                 format!("Flash #{h} · {count}× ({duration_ms}ms)")
+            }
+            RgbAction::Breathe {
+                hex,
+                percent,
+                period_ms,
+            } => {
+                let h = normalize_hex(hex).unwrap_or_else(|| hex.to_uppercase());
+                format!("Breathe #{h} · {percent}% ({period_ms}ms)")
             }
         }
     }
@@ -982,6 +1002,13 @@ mod tests {
             duration_ms: 500,
         };
         assert_eq!(flash.summary(), "Flash #EF4444 · 3× (500ms)");
+
+        let breathe = RgbAction::Breathe {
+            hex: "06B6D4".into(),
+            percent: 70,
+            period_ms: 2400,
+        };
+        assert_eq!(breathe.summary(), "Breathe #06B6D4 · 70% (2400ms)");
 
         assert_eq!(Trigger::BatteryLow { threshold: 15 }.label(), "Battery Low (≤15%)");
         assert_eq!(

@@ -190,6 +190,15 @@ fn execute_action_inner(
         );
     }
 
+    if let RgbAction::Breathe {
+        hex,
+        percent,
+        period_ms,
+    } = action
+    {
+        return start_breathe_effect(hex, *percent, *period_ms, target, force_mode_update);
+    }
+
     let mut guard = backend()
         .lock()
         .map_err(|_| "OpenRGB backend lock poisoned".to_string())?;
@@ -896,6 +905,7 @@ impl OpenRgbBackend {
                     &saved_sizes,
                 )
             }
+            RgbAction::Breathe { .. } => Ok(()),
             }
         });
         if result.is_ok()
