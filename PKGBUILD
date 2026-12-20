@@ -1,7 +1,7 @@
 # Maintainer: Oguz Kagan Eren <oguzkaganeren@gmail.com>
 
 pkgname=openrgb-ruler
-pkgver=3.3.1
+pkgver=3.3.2
 pkgrel=1
 pkgdesc="GUI for automated RGB lighting control rules via OpenRGB (Rust + GPUI Kit)"
 arch=('x86_64')
@@ -24,7 +24,7 @@ optdepends=(
 )
 install=${pkgname}.install
 source=("https://github.com/oguzkaganeren/openrgb-ruler/releases/download/v${pkgver}/openrgb-ruler-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('8adb5a3fd1e891cf566ba0c5858d8b6d08044f8b888bc6c07dc24c6df2c9e515')
+sha256sums=('9c528b2bc88f22f3c76e409dc19aaf454e5d20ece261c3ddca914dbd43cd2b48')
 
 package() {
   install -Dm755 "${srcdir}/openrgb-ruler" \
