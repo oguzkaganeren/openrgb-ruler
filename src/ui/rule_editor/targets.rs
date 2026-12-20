@@ -2,69 +2,82 @@ use super::*;
 
 impl RuleEditorView {
     pub(super) fn render_devices_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let p = self.palette(cx);
         let store_snap = self.store.read(cx);
         let devices = store_snap.devices.clone();
         let refreshing = store_snap.hardware_refreshing;
 
         v_flex()
-            .gap_2p5()
+            .gap_3p5()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_3()
+                    .child(micro_label("Target Devices", p.text_dim))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(theme.muted_foreground)
-                            .child("Target devices"),
-                    )
-                    .when(self.specific_devices, |this| {
-                        this.child(
-                            Button::new("ed-refresh-devs")
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .label("Refresh")
-                                .loading(refreshing)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    refresh_hardware_async(
-                                        this.store.clone(),
-                                        Some(window.window_handle()),
-                                        true,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    }),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(self.specific_devices, |this| {
+                                this.child(
+                                    Button::new("ed-refresh-devs")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Refresh")
+                                        .loading(refreshing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            refresh_hardware_async(
+                                                this.store.clone(),
+                                                Some(window.window_handle()),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                segmented_tabs(
+                                    "editor-device-tabs",
+                                    ["All Devices", "Specific Devices & Zones"],
+                                    if self.specific_devices { 1 } else { 0 },
+                                    p,
+                                    {
+                                        let this = cx.entity().clone();
+                                        move |ix, _, cx| {
+                                            this.update(cx, |this, cx| {
+                                                this.specific_devices = ix == 1;
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                ),
+                            ),
+                    ),
             )
-            .child(
-                TabBar::new("editor-device-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(if self.specific_devices { 1 } else { 0 })
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.specific_devices = *ix == 1;
-                        cx.notify();
-                    }))
-                    .child(Tab::new().label("All Devices"))
-                    .child(Tab::new().label("Specific Devices & Zones")),
-            )
+            .when(!self.specific_devices, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Applies to every connected OpenRGB device and zone."),
+                )
+            })
             .when(self.specific_devices, |this| {
                 this.child(
                     v_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .when(devices.is_empty(), |this| {
                             this.child(
                                 div()
                                     .p_3()
-                                    .rounded(theme.radius_tokens().md)
-                                    .bg(theme.background)
+                                    .rounded(px(9.))
+                                    .bg(p.surface_subtle)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(p.border)
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(p.text_muted)
                                     .child("No OpenRGB devices detected. Ensure OpenRGB has device permissions, then click Refresh."),
                             )
                         })
@@ -77,23 +90,24 @@ impl RuleEditorView {
                                     .selected_zone_targets
                                     .iter()
                                     .any(|(d, _)| *d == dev_id);
+                            let active = whole_checked || any_zone_checked;
                             let all_zone_ids: Vec<u32> = dev.zones.iter().map(|z| z.id).collect();
 
                             v_flex()
-                                .gap_1p5()
-                                .px_3()
-                                .py_2()
-                                .rounded(theme.radius_tokens().md)
-                                .bg(if whole_checked || any_zone_checked {
-                                    theme.primary.opacity(0.08)
+                                .gap_2()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(10.))
+                                .bg(if active {
+                                    p.accent_soft
                                 } else {
-                                    theme.background
+                                    p.surface_subtle
                                 })
                                 .border_1()
-                                .border_color(if whole_checked || any_zone_checked {
-                                    theme.primary
+                                .border_color(if active {
+                                    p.accent.opacity(0.6)
                                 } else {
-                                    theme.border
+                                    p.border
                                 })
                                 .child(
                                     h_flex()
@@ -120,8 +134,16 @@ impl RuleEditorView {
                                         )
                                         .when(has_multi_zones, |this| {
                                             this.child(
-                                                Tag::secondary()
-                                                    .xsmall()
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(5.))
+                                                    .bg(p.surface)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .text_size(px(10.))
+                                                    .font_medium()
+                                                    .text_color(p.text_muted)
                                                     .child(format!("{} zones", dev.zones.len())),
                                             )
                                         }),
@@ -162,7 +184,7 @@ impl RuleEditorView {
                                                     cx.notify();
                                                 }));
                                                 if z_checked {
-                                                    btn.primary()
+                                                    btn.primary().outline()
                                                 } else {
                                                     btn.outline()
                                                 }

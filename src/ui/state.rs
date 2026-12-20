@@ -40,6 +40,7 @@ pub struct AppStore {
     pub wallpaper_refreshing: bool,
     pub activity: Vec<ActivityEntry>,
     pub last_event_summary: String,
+    pub editor_request: Option<(Option<Rule>, bool)>,
 }
 
 #[derive(Clone)]
@@ -67,7 +68,18 @@ impl AppStore {
             wallpaper_refreshing: false,
             activity: Vec::new(),
             last_event_summary: "Watchers active".to_string(),
+            editor_request: None,
         }
+    }
+
+    pub fn request_rule_editor(
+        &mut self,
+        existing: Option<Rule>,
+        is_edit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor_request = Some((existing, is_edit));
+        cx.notify();
     }
 
     pub fn global(cx: &App) -> Entity<Self> {

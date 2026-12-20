@@ -759,7 +759,7 @@ impl RuleEditorView {
         match save_res {
             Ok(()) => {
                 self.store.update(cx, |_, cx| cx.notify());
-                window.close_sheet(cx);
+                cx.emit(RuleEditorEvent::Close);
                 let msg = if is_edit {
                     format!("Updated rule \"{name}\"")
                 } else {

@@ -82,6 +82,7 @@ impl RuleEditorView {
     }
 
     pub(super) fn render_action_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
         let theme = cx.theme().clone();
         let store_snap = self.store.read(cx);
         let profiles = store_snap.profiles.clone();
@@ -98,42 +99,85 @@ impl RuleEditorView {
         let scaled_hex = format_rgb_hex(sr, sg, sb);
 
         v_flex()
-            .gap_2p5()
+            .gap_3p5()
+            .child(micro_label("What It Does", p.text_dim))
             .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(theme.muted_foreground)
-                    .child("Action"),
+                v_flex()
+                    .gap_2()
+                    .children(ACTION_TYPES.chunks(6).enumerate().map(|(row_idx, row)| {
+                        h_flex()
+                            .id(("ed-action-row", row_idx))
+                            .gap_2()
+                            .children(row.iter().map(|&(idx, label)| {
+                                let selected = self.action_tab == idx;
+                                v_flex()
+                                    .id(("ed-action-pill", idx))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_2p5()
+                                    .rounded(px(10.))
+                                    .bg(if selected {
+                                        p.accent_soft
+                                    } else {
+                                        p.surface_subtle
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        p.accent.opacity(0.65)
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(move |s| {
+                                        if selected {
+                                            s.border_color(p.accent)
+                                        } else {
+                                            s.bg(p.surface_hover).border_color(p.border_strong)
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.action_tab = idx;
+                                        this.error_message = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(action_icon(idx))
+                                            .size(px(16.))
+                                            .text_color(if selected {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .truncate()
+                                            .text_color(if selected {
+                                                p.text
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(label),
+                                    )
+                            }))
+                    })),
             )
-            .child(h_flex().flex_wrap().gap_1().children(
-                ACTION_TYPES.iter().map(|&(idx, label)| {
-                    let selected = self.action_tab == idx;
-                    let btn = Button::new(("ed-action-pill", idx))
-                        .xsmall()
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.action_tab = idx;
-                            this.error_message = None;
-                            cx.notify();
-                        }));
-                    if selected {
-                        btn.primary()
-                    } else {
-                        btn.outline()
-                    }
-                }),
-            ))
             .when(self.action_tab == 0, |this| {
                 this.child(
                     h_flex()
                         .gap_2p5()
                         .items_center()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             Icon::new(IconName::Power)
                                 .small()
@@ -152,10 +196,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_3()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .justify_between()
@@ -278,10 +322,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_3()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .justify_between()
@@ -348,7 +392,17 @@ impl RuleEditorView {
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(
-                                                    Tag::secondary().xsmall().child(badge),
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(5.))
+                                                        .bg(p.surface)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .text_size(px(10.))
+                                                        .font_medium()
+                                                        .text_color(p.text_muted)
+                                                        .child(badge),
                                                 )
                                                 .child(
                                                     div()
@@ -373,7 +427,17 @@ impl RuleEditorView {
                                                 })
                                                 .when(turn_off, |this| {
                                                     this.child(
-                                                        Tag::secondary().xsmall().child("Off"),
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(5.))
+                                                            .bg(p.surface)
+                                                            .border_1()
+                                                            .border_color(p.border)
+                                                            .text_size(px(10.))
+                                                            .font_medium()
+                                                            .text_color(p.text_dim)
+                                                            .child("Off"),
                                                     )
                                                 })
                                                 .child(
@@ -602,10 +666,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_3()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .justify_between()
@@ -949,10 +1013,10 @@ impl RuleEditorView {
                         .gap_2p5()
                         .items_center()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             Icon::new(IconName::RefreshCw)
                                 .small()
@@ -971,10 +1035,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_2p5()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .gap_2()
@@ -1039,10 +1103,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_2p5()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .gap_3()
@@ -1100,10 +1164,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_2p5()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .gap_3()
@@ -1145,10 +1209,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_2p5()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .gap_3()
@@ -1205,10 +1269,10 @@ impl RuleEditorView {
                 this.child(
                     div()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Maps system battery capacity (/sys/class/power_supply/BAT*) from red (0%) → amber (50%) → green (100%)."),
@@ -1219,10 +1283,10 @@ impl RuleEditorView {
                     v_flex()
                         .gap_2()
                         .p_3()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.background)
+                        .rounded(px(10.))
+                        .bg(p.surface_subtle)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(p.border)
                         .child(
                             h_flex()
                                 .gap_2()

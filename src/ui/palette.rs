@@ -1,7 +1,8 @@
 use gpui_kit::{
-    App, Hsla, IntoElement, ParentElement as _, Styled as _, Window,
+    App, Hsla, IntoElement, InteractiveElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
-    component::{StyledExt as _, Theme, ThemeMode},
+    component::{StyledExt as _, Theme, ThemeMode, h_flex},
     div, hsla, px, rgb,
 };
 
@@ -94,29 +95,92 @@ pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
 
     let p = UiPalette::for_mode(dark);
     Theme::update(cx, |theme| {
+        // Surface & chrome tokens
         theme.colors.background = p.canvas_bg;
         theme.colors.foreground = p.text;
         theme.colors.sidebar = p.sidebar_bg;
         theme.colors.sidebar_border = p.border;
         theme.colors.sidebar_accent = p.surface_hover;
+        theme.colors.sidebar_accent_foreground = p.text;
         theme.colors.title_bar = p.sidebar_bg;
+        theme.colors.title_bar_border = p.border;
+        theme.colors.status_bar = p.status_bar_bg;
+        theme.colors.status_bar_border = p.border;
         theme.colors.border = p.border;
-        theme.colors.input = p.border_strong;
+        theme.colors.input = p.border;
         theme.colors.ring = p.accent;
+        theme.colors.popover = p.surface;
+        theme.colors.popover_foreground = p.text;
+        theme.colors.muted = p.surface_subtle;
+        theme.colors.muted_foreground = p.text_muted;
+        theme.colors.accent = p.surface_hover;
+        theme.colors.accent_foreground = p.text;
+
+        // Primary & semantic accent tokens
         theme.colors.primary = p.accent;
         theme.colors.primary_hover = p.accent_hover;
         theme.colors.primary_active = p.accent_hover;
         theme.colors.primary_foreground = p.accent_fg;
-        theme.colors.button_primary = p.accent;
-        theme.colors.button_primary_hover = p.accent_hover;
-        theme.colors.button_primary_active = p.accent_hover;
-        theme.colors.button_primary_foreground = p.accent_fg;
-        theme.colors.switch = p.surface_hover;
+
         theme.colors.secondary = p.surface_subtle;
-        theme.colors.muted = p.surface_subtle;
-        theme.colors.muted_foreground = p.text_muted;
-        theme.colors.popover = p.surface;
-        theme.colors.accent = p.surface_hover;
+        theme.colors.secondary_hover = p.surface_hover;
+        theme.colors.secondary_active = p.surface;
+        theme.colors.secondary_foreground = p.text_muted;
+
+        theme.colors.danger = p.danger;
+        theme.colors.danger_hover = p.danger.opacity(0.9);
+        theme.colors.danger_active = p.danger.opacity(0.8);
+        theme.colors.danger_foreground = p.accent_fg;
+
+        theme.colors.success = p.success;
+        theme.colors.success_hover = p.success.opacity(0.9);
+        theme.colors.success_active = p.success.opacity(0.8);
+        theme.colors.success_foreground = p.accent_fg;
+
+        // Unified Button tokens — soft translucent accent + calm subtle neutral surfaces
+        theme.colors.button = p.surface_subtle;
+        theme.colors.button_hover = p.surface_hover;
+        theme.colors.button_active = if dark {
+            rgb(0x282c36).into()
+        } else {
+            rgb(0xe4e7ec).into()
+        };
+        theme.colors.button_foreground = p.text;
+
+        theme.colors.button_primary = p.accent.opacity(if dark { 0.14 } else { 0.11 });
+        theme.colors.button_primary_hover = p.accent.opacity(if dark { 0.24 } else { 0.18 });
+        theme.colors.button_primary_active = p.accent.opacity(if dark { 0.34 } else { 0.26 });
+        theme.colors.button_primary_foreground = if dark { p.text } else { p.accent };
+
+        theme.colors.button_secondary = p.surface_subtle;
+        theme.colors.button_secondary_hover = p.surface_hover;
+        theme.colors.button_secondary_active = p.surface;
+        theme.colors.button_secondary_foreground = p.text_muted;
+
+        theme.colors.button_danger = p.danger.opacity(0.14);
+        theme.colors.button_danger_hover = p.danger.opacity(0.24);
+        theme.colors.button_danger_active = p.danger.opacity(0.34);
+        theme.colors.button_danger_foreground = p.danger;
+
+        theme.colors.button_success = p.success.opacity(0.14);
+        theme.colors.button_success_hover = p.success.opacity(0.24);
+        theme.colors.button_success_active = p.success.opacity(0.34);
+        theme.colors.button_success_foreground = p.success;
+
+        // Unified Tab & Segmented TabBar tokens
+        theme.colors.tab_bar = p.sidebar_bg;
+        theme.colors.tab_bar_segmented = p.surface_subtle;
+        theme.colors.tab = gpui_kit::transparent_black();
+        theme.colors.tab_foreground = p.text_muted;
+        theme.colors.tab_active = p.accent_soft;
+        theme.colors.tab_active_foreground = p.text;
+
+        // Controls
+        theme.colors.switch = p.surface_hover;
+
+        // Harmonized corner radii matching our 12px cards & 9px controls
+        theme.radius = px(9.);
+        theme.radius_lg = px(12.);
     });
 }
 
@@ -193,4 +257,60 @@ pub fn micro_label(text: impl Into<String>, color: Hsla) -> impl IntoElement {
         .font_semibold()
         .text_color(color)
         .child(text.into().to_uppercase())
+}
+
+/// Cohesive segmented tab control styled to match the soft-accent bordered chip design.
+pub fn segmented_tabs<const N: usize>(
+    id: &'static str,
+    labels: [&'static str; N],
+    selected: usize,
+    p: UiPalette,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let on_select = std::rc::Rc::new(on_select);
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(10.))
+        .bg(p.surface_subtle)
+        .border_1()
+        .border_color(p.border)
+        .children(labels.into_iter().enumerate().map(|(ix, label)| {
+            let active = ix == selected;
+            let cb = on_select.clone();
+            div()
+                .id((id, ix))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(30.))
+                .px_3p5()
+                .rounded(px(7.))
+                .text_xs()
+                .font_medium()
+                .bg(if active {
+                    p.accent_soft
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .border_1()
+                .border_color(if active {
+                    p.accent.opacity(0.6)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_color(if active { p.text } else { p.text_muted })
+                .hover(move |s| {
+                    if active {
+                        s.border_color(p.accent).bg(p.accent.opacity(0.2))
+                    } else {
+                        s.text_color(p.text).bg(p.surface_hover)
+                    }
+                })
+                .on_click(move |_, window, cx| cb(ix, window, cx))
+                .child(label)
+        }))
 }

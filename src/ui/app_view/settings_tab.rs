@@ -176,7 +176,8 @@ impl AppView {
                                     .child(
                                         Button::new("settings-reset-btn")
                                             .ghost()
-                                            .small()
+                                            .h(px(34.))
+                                            .px_3p5()
                                             .label("Reset")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.reset_settings_defaults(window, cx);
@@ -185,7 +186,9 @@ impl AppView {
                                     .child(
                                         Button::new("settings-save-btn")
                                             .primary()
-                                            .small()
+                                            .outline()
+                                            .h(px(34.))
+                                            .px_4()
                                             .icon(IconName::Check)
                                             .label("Save")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -261,29 +264,32 @@ impl AppView {
                                                     ),
                                             )
                                             .child(
-                                                TabBar::new("settings-theme-tabs")
-                                                    .segmented()
-                                                    .small()
-                                                    .selected_index(usize::from(!is_dark))
-                                                    .on_click(cx.listener(
-                                                        |this, ix: &usize, window, cx| {
-                                                            let dark = *ix == 0;
+                                                segmented_tabs(
+                                                    "settings-theme-tabs",
+                                                    ["Dark", "Light"],
+                                                    usize::from(!is_dark),
+                                                    p,
+                                                    {
+                                                        let this = cx.entity().clone();
+                                                        move |ix, window, cx| {
+                                                            let dark = ix == 0;
                                                             apply_theme(dark, Some(window), cx);
-                                                            let mut s = this
-                                                                .store
-                                                                .read(cx)
-                                                                .settings
-                                                                .clone();
-                                                            s.dark_mode = dark;
-                                                            save_settings_async(
-                                                                this.store.clone(),
-                                                                s,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(Tab::new().label("Dark"))
-                                                    .child(Tab::new().label("Light")),
+                                                            this.update(cx, |this, cx| {
+                                                                let mut s = this
+                                                                    .store
+                                                                    .read(cx)
+                                                                    .settings
+                                                                    .clone();
+                                                                s.dark_mode = dark;
+                                                                save_settings_async(
+                                                                    this.store.clone(),
+                                                                    s,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    },
+                                                ),
                                             ),
                                     )
                                     .child(Separator::horizontal())
@@ -422,37 +428,39 @@ impl AppView {
                                                     .child("Default mode"),
                                             )
                                             .child(
-                                                TabBar::new("settings-wp-mode")
-                                                    .segmented()
-                                                    .small()
-                                                    .selected_index(wp_mode_idx)
-                                                    .on_click(cx.listener(
-                                                        |this, ix: &usize, _, cx| {
-                                                            this.quick_wallpaper_mode = match *ix {
-                                                                1 => WallpaperColorMode::Dominant,
-                                                                2 => WallpaperColorMode::Palette,
-                                                                3 => WallpaperColorMode::Flow,
-                                                                _ => WallpaperColorMode::Vibrant,
-                                                            };
-                                                            let mut s = this
-                                                                .store
-                                                                .read(cx)
-                                                                .settings
-                                                                .clone();
-                                                            s.wallpaper_mode =
-                                                                this.quick_wallpaper_mode;
-                                                            save_settings_async(
-                                                                this.store.clone(),
-                                                                s,
-                                                                cx,
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(Tab::new().label("Vibrant"))
-                                                    .child(Tab::new().label("Dominant"))
-                                                    .child(Tab::new().label("Palette"))
-                                                    .child(Tab::new().label("Flow")),
+                                                segmented_tabs(
+                                                    "settings-wp-mode",
+                                                    ["Vibrant", "Dominant", "Palette", "Flow"],
+                                                    wp_mode_idx,
+                                                    p,
+                                                    {
+                                                        let this = cx.entity().clone();
+                                                        move |ix, _, cx| {
+                                                            this.update(cx, |this, cx| {
+                                                                this.quick_wallpaper_mode =
+                                                                    match ix {
+                                                                        1 => WallpaperColorMode::Dominant,
+                                                                        2 => WallpaperColorMode::Palette,
+                                                                        3 => WallpaperColorMode::Flow,
+                                                                        _ => WallpaperColorMode::Vibrant,
+                                                                    };
+                                                                let mut s = this
+                                                                    .store
+                                                                    .read(cx)
+                                                                    .settings
+                                                                    .clone();
+                                                                s.wallpaper_mode =
+                                                                    this.quick_wallpaper_mode;
+                                                                save_settings_async(
+                                                                    this.store.clone(),
+                                                                    s,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    },
+                                                ),
                                             ),
                                     )
                                     .child(Separator::horizontal())

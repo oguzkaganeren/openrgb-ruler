@@ -94,7 +94,9 @@ impl AppView {
                         .child(
                             Button::new("empty-create-rule")
                                 .primary()
-                                .small()
+                                .outline()
+                                .h(px(34.))
+                                .px_4()
                                 .icon(IconName::Plus)
                                 .label("New Rule")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -283,7 +285,8 @@ impl AppView {
                                 this.child(
                                     Button::new("rules-groups-btn")
                                         .outline()
-                                        .small()
+                                        .h(px(34.))
+                                        .px_3p5()
                                         .icon(IconName::Folder)
                                         .label("Groups")
                                         .dropdown_menu_with_anchor(
@@ -332,7 +335,8 @@ impl AppView {
                                 this.child(
                                     Button::new("rules-sim-btn")
                                         .outline()
-                                        .small()
+                                        .h(px(34.))
+                                        .px_3p5()
                                         .icon(IconName::Activity)
                                         .label("Simulate")
                                         .dropdown_menu_with_anchor(
@@ -362,7 +366,8 @@ impl AppView {
                             .child(
                                 Button::new("rules-templates-btn")
                                     .outline()
-                                    .small()
+                                    .h(px(34.))
+                                    .px_3p5()
                                     .icon(IconName::LayoutDashboard)
                                     .label("Templates")
                                     .dropdown_menu_with_anchor(
@@ -414,7 +419,8 @@ impl AppView {
                             .child(
                                 Button::new("rules-more-btn")
                                     .outline()
-                                    .small()
+                                    .h(px(34.))
+                                    .w(px(34.))
                                     .icon(IconName::Ellipsis)
                                     .tooltip("More actions")
                                     .dropdown_menu_with_anchor(
@@ -605,7 +611,9 @@ impl AppView {
                             .child(
                                 Button::new("new-rule-btn")
                                     .primary()
-                                    .small()
+                                    .outline()
+                                    .h(px(34.))
+                                    .px_4()
                                     .icon(IconName::Plus)
                                     .label("New Rule")
                                     .on_click(cx.listener(|this, _, window, cx| {

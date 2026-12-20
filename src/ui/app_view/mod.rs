@@ -16,7 +16,6 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         separator::Separator,
         switch::Switch,
-        tab::{Tab, TabBar},
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -31,8 +30,8 @@ use crate::model::{
     default_flow_fps, default_flow_speed_ms,
 };
 use crate::openrgb;
-use crate::ui::palette::{UiPalette, ambient_color, apply_theme, device_icon, micro_label};
-use crate::ui::rule_editor::RuleEditorView;
+use crate::ui::palette::{UiPalette, ambient_color, apply_theme, device_icon, micro_label, segmented_tabs};
+use crate::ui::rule_editor::{RuleEditorEvent, RuleEditorView};
 use crate::ui::state::{
     AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast,
     refresh_hardware_async, refresh_wallpaper_async, resize_zone_async, save_settings_async,
@@ -94,6 +93,8 @@ pub struct AppView {
     settings_advanced_open: bool,
     sim_last_trigger: Option<String>,
     sim_results: Vec<crate::watcher::SimulatedRule>,
+    active_editor: Option<Entity<RuleEditorView>>,
+    _editor_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,8 +185,30 @@ impl AppView {
             settings_advanced_open: false,
             sim_last_trigger: None,
             sim_results: Vec::new(),
+            active_editor: None,
+            _editor_sub: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn process_editor_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req = self.store.update(cx, |s, _| s.editor_request.take());
+        let Some((existing, is_edit)) = req else {
+            return;
+        };
+        let store = self.store.clone();
+        let editor = cx.new(|cx| RuleEditorView::create(store, existing, is_edit, window, cx));
+        let focus_handle = editor.read(cx).name_focus_handle(cx);
+        focus_handle.focus(window, cx);
+        let sub = cx.subscribe(&editor, |this, _, event: &RuleEditorEvent, cx| {
+            if matches!(event, RuleEditorEvent::Close) {
+                this.active_editor = None;
+                this._editor_sub = None;
+                cx.notify();
+            }
+        });
+        self.active_editor = Some(editor);
+        self._editor_sub = Some(sub);
     }
 
     pub(super) fn toggle_autostart(
@@ -662,7 +685,7 @@ impl AppView {
         p: UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.active_tab == tab;
+        let active = self.active_tab == tab && self.active_editor.is_none();
         h_flex()
             .id(id)
             .cursor_pointer()
@@ -687,6 +710,8 @@ impl AppView {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
+                this.active_editor = None;
+                this._editor_sub = None;
                 cx.notify();
             }))
             .child(
@@ -994,6 +1019,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_device_pickers(window, cx);
+        self.process_editor_request(window, cx);
         let p = self.palette(cx);
         let wp_palette = self.store.read(cx).wallpaper_palette.clone();
         let amb = ambient_color(wp_palette.as_ref(), p.accent);
@@ -1032,18 +1058,26 @@ impl Render for AppView {
                                         linear_color_stop(amb.opacity(0.0), 1.0),
                                     )),
                             )
-                            .child(div().relative().size_full().child(match self.active_tab {
-                                ActiveTab::Rules => self.render_rules_tab(cx).into_any_element(),
-                                ActiveTab::Devices => {
-                                    self.render_devices_tab(cx).into_any_element()
-                                }
-                                ActiveTab::Activity => {
-                                    self.render_activity_tab(cx).into_any_element()
-                                }
-                                ActiveTab::Settings => {
-                                    self.render_settings_tab(cx).into_any_element()
-                                }
-                            })),
+                            .child(div().relative().size_full().child(
+                                if let Some(editor) = self.active_editor.clone() {
+                                    editor.into_any_element()
+                                } else {
+                                    match self.active_tab {
+                                        ActiveTab::Rules => {
+                                            self.render_rules_tab(cx).into_any_element()
+                                        }
+                                        ActiveTab::Devices => {
+                                            self.render_devices_tab(cx).into_any_element()
+                                        }
+                                        ActiveTab::Activity => {
+                                            self.render_activity_tab(cx).into_any_element()
+                                        }
+                                        ActiveTab::Settings => {
+                                            self.render_settings_tab(cx).into_any_element()
+                                        }
+                                    }
+                                },
+                            )),
                     ),
             )
             .child(self.render_status_bar(cx))

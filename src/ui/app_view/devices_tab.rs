@@ -301,7 +301,9 @@ impl AppView {
                                     .child(
                                         Button::new("quick-wp-sync-btn")
                                             .primary()
-                                            .small()
+                                            .outline()
+                                            .h(px(34.))
+                                            .px_4()
                                             .icon(IconName::Sparkles)
                                             .label("Sync LEDs")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -974,6 +976,7 @@ impl AppView {
                                 .child(
                                     Button::new(("zsz-apply", key_base))
                                         .primary()
+                                        .outline()
                                         .xsmall()
                                         .icon(IconName::Check)
                                         .label("Apply")
