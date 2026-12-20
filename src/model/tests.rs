@@ -1,4 +1,5 @@
 use super::*;
+use super::action::SequenceStep;
 
 #[test]
 fn hex_and_brightness_scaling() {

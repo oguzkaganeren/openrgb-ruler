@@ -390,10 +390,10 @@ pub(super) async fn temperature_watcher(
                                 above.push(*threshold_c);
                             }
                         }
-                        Trigger::TemperatureBelow { threshold_c } => {
-                            if !below.contains(threshold_c) {
-                                below.push(*threshold_c);
-                            }
+                        Trigger::TemperatureBelow { threshold_c }
+                            if !below.contains(threshold_c) =>
+                        {
+                            below.push(*threshold_c);
                         }
                         _ => {}
                     }

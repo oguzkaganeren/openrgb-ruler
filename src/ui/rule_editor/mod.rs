@@ -232,7 +232,7 @@ pub(super) fn trigger_icon(type_id: usize) -> IconName {
         6 | 7 => IconName::Moon,
         8 => IconName::Calendar,
         9 => IconName::Wallpaper,
-        10 | 11 | 12 => IconName::Zap,
+        10..=12 => IconName::Zap,
         13 => IconName::Moon,
         14 => IconName::Sun,
         15 => IconName::Activity,

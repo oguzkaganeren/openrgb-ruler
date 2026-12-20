@@ -406,14 +406,8 @@ mod tests {
         let system = load_settings_from(&path);
         assert_eq!(system.effective_theme_mode(), ThemePreference::System);
         assert!(system.use_system_accent);
-        assert_eq!(
-            ThemePreference::System.resolve_dark(Some(false), true),
-            false
-        );
-        assert_eq!(
-            ThemePreference::System.resolve_dark(None, true),
-            true
-        );
+        assert!(!ThemePreference::System.resolve_dark(Some(false), true));
+        assert!(ThemePreference::System.resolve_dark(None, true));
         let _ = fs::remove_dir_all(&dir);
     }
 }

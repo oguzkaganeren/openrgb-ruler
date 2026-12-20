@@ -625,7 +625,7 @@ mod action;
 #[cfg(test)]
 mod tests;
 
-pub use action::{RgbAction, SequenceStep, WallpaperColorMode, ZoneColorAssignment};
+pub use action::{RgbAction, WallpaperColorMode, ZoneColorAssignment};
 
 /// Normalize a hex string (with or without leading `#`) into uppercase 6-char hex.
 pub fn normalize_hex(input: &str) -> Option<String> {
