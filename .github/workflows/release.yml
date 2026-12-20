@@ -154,7 +154,7 @@ jobs:
           pkgbuild: ./PKGBUILD
           assets: |
             ./openrgb-ruler.install
-          commit_username: Oguz Kaganer Eren
+          commit_username: Oguz Kagan Eren
           commit_email: oguzkaganeren@gmail.com
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_message: "chore: release v${{ needs.release.outputs.new_version }}"

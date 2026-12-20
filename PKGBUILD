@@ -1,4 +1,4 @@
-# Maintainer: Oguz Kaganer Eren <oguzkaganeren@gmail.com>
+# Maintainer: Oguz Kagan Eren <oguzkaganeren@gmail.com>
 
 pkgname=openrgb-ruler
 pkgver=3.3.0
