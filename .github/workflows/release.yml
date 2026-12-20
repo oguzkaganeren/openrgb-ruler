@@ -20,6 +20,8 @@ jobs:
   release:
     name: Build and Release
     runs-on: ubuntu-24.04
+    outputs:
+      new_version: ${{ steps.version.outputs.new_version }}
 
     steps:
       - name: Checkout
@@ -133,3 +135,26 @@ jobs:
             ## Requirements
             - OpenRGB must be installed and accessible in PATH
             - DBus session & system bus (standard on KDE/GNOME/Wayland desktops)
+
+  publish-aur:
+    name: Publish to AUR
+    needs: release
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.new_version }}
+
+      - name: Publish AUR package
+        uses: KSXGitHub/github-actions-deploy-aur@v4
+        with:
+          pkgname: openrgb-ruler
+          pkgbuild: ./PKGBUILD
+          assets: |
+            ./openrgb-ruler.install
+          commit_username: Oguz Kaganer Eren
+          commit_email: oguzkaganeren@gmail.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "chore: release v${{ needs.release.outputs.new_version }}"
