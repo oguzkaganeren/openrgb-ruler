@@ -40,6 +40,7 @@ use crate::ui::state::{
 
 mod activity_tab;
 mod devices_tab;
+mod rule_card;
 mod rules_tab;
 mod settings_tab;
 
