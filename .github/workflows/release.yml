@@ -148,7 +148,7 @@ jobs:
           ref: v${{ needs.release.outputs.new_version }}
 
       - name: Publish AUR package
-        uses: KSXGitHub/github-actions-deploy-aur@v4
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
         with:
           pkgname: openrgb-ruler
           pkgbuild: ./PKGBUILD
