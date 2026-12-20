@@ -137,6 +137,10 @@ pub enum WatcherEvent {
         error: Option<String>,
     },
     WallpaperUpdated(WallpaperPalette),
+    SystemAppearanceUpdated {
+        dark: Option<bool>,
+        accent: Option<(f64, f64, f64)>,
+    },
 }
 
 

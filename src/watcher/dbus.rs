@@ -440,12 +440,50 @@ pub(super) async fn upower_watcher_inner(
     Ok(())
 }
 
-// ── DBus: XDG Desktop Portal Settings (Dark / Light theme) ───────────────────
+// ── DBus: XDG Desktop Portal Settings (Dark / Light theme & accent color) ────
 
 pub(super) fn parse_color_scheme_value(val: &zbus::Variant<'_>) -> Option<u32> {
     match val {
         zbus::Variant::U32(v) => Some(*v),
         zbus::Variant::Variant(inner) => parse_color_scheme_value(inner),
+        _ => None,
+    }
+}
+
+pub(super) fn color_scheme_to_dark(scheme: Option<u32>) -> Option<bool> {
+    match scheme {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `org.freedesktop.appearance` → `accent-color` (`(ddd)` RGB in `0.0..=1.0`).
+pub(super) fn parse_accent_color_value(val: &zbus::Variant<'_>) -> Option<(f64, f64, f64)> {
+    match val {
+        zbus::Variant::Variant(inner) => parse_accent_color_value(inner),
+        zbus::Variant::Structure(s) => {
+            let fields = s.fields();
+            if fields.len() != 3 {
+                return None;
+            }
+            let r = match &fields[0] {
+                zbus::Variant::F64(v) => *v,
+                _ => return None,
+            };
+            let g = match &fields[1] {
+                zbus::Variant::F64(v) => *v,
+                _ => return None,
+            };
+            let b = match &fields[2] {
+                zbus::Variant::F64(v) => *v,
+                _ => return None,
+            };
+            if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                return None;
+            }
+            Some((r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)))
+        }
         _ => None,
     }
 }
@@ -467,23 +505,57 @@ pub(super) async fn theme_watcher(
             parse_color_scheme_value(&val)
         });
 
+    let mut prev_accent: Option<(f64, f64, f64)> = proxy
+        .read("org.freedesktop.appearance", "accent-color")
+        .await
+        .ok()
+        .and_then(|v| {
+            let val: zbus::Variant<'_> = v.into();
+            parse_accent_color_value(&val)
+        });
+
+    let _ = event_tx.send(WatcherEvent::SystemAppearanceUpdated {
+        dark: color_scheme_to_dark(prev_scheme),
+        accent: prev_accent,
+    });
+
     while let Some(signal) = stream.next().await {
         let Ok(args) = signal.args() else { continue };
-        if *args.namespace() != "org.freedesktop.appearance" || *args.key() != "color-scheme" {
+        if *args.namespace() != "org.freedesktop.appearance" {
             continue;
         }
-        let Some(scheme) = parse_color_scheme_value(args.value()) else {
-            continue;
-        };
-        let was = prev_scheme.replace(scheme);
-        if was == Some(scheme) {
-            continue;
-        }
-        match scheme {
-            1 => evaluate_trigger(&Trigger::ThemeDark, &rules, &event_tx).await,
-            2 => evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await,
-            0 if was == Some(1) => {
-                evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await
+        match *args.key() {
+            "color-scheme" => {
+                let Some(scheme) = parse_color_scheme_value(args.value()) else {
+                    continue;
+                };
+                let was = prev_scheme.replace(scheme);
+                if was == Some(scheme) {
+                    continue;
+                }
+                let _ = event_tx.send(WatcherEvent::SystemAppearanceUpdated {
+                    dark: color_scheme_to_dark(Some(scheme)),
+                    accent: prev_accent,
+                });
+                match scheme {
+                    1 => evaluate_trigger(&Trigger::ThemeDark, &rules, &event_tx).await,
+                    2 => evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await,
+                    0 if was == Some(1) => {
+                        evaluate_trigger(&Trigger::ThemeLight, &rules, &event_tx).await
+                    }
+                    _ => {}
+                }
+            }
+            "accent-color" => {
+                let accent = parse_accent_color_value(args.value());
+                if accent == prev_accent {
+                    continue;
+                }
+                prev_accent = accent;
+                let _ = event_tx.send(WatcherEvent::SystemAppearanceUpdated {
+                    dark: color_scheme_to_dark(prev_scheme),
+                    accent: prev_accent,
+                });
             }
             _ => {}
         }

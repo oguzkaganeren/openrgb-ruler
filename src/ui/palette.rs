@@ -1,13 +1,19 @@
 use gpui_kit::{
-    App, Hsla, IntoElement, InteractiveElement as _, ParentElement as _,
+    App, Global, Hsla, IntoElement, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
-    component::{StyledExt as _, Theme, ThemeMode, h_flex},
+    component::{ActiveTheme as _, StyledExt as _, Theme, ThemeMode, h_flex},
     div, hsla, px, rgb,
 };
 
+use crate::config::AppSettings;
 use crate::ui::state::hex_to_hsla;
 use crate::wallpaper::WallpaperPalette;
+
+#[derive(Clone, Copy)]
+struct ActivePalette(UiPalette);
+
+impl Global for ActivePalette {}
 
 /// Bespoke surface, border, text, and accent tokens inspired by Irori, Kopuz, Navop, and Argus.
 #[derive(Clone, Copy)]
@@ -34,7 +40,11 @@ pub struct UiPalette {
 
 impl UiPalette {
     pub fn for_mode(is_dark: bool) -> Self {
-        if is_dark {
+        Self::for_theme(is_dark, None)
+    }
+
+    pub fn for_theme(is_dark: bool, custom_accent: Option<(f64, f64, f64)>) -> Self {
+        let mut p = if is_dark {
             // Irori obsidian canvas + warm hearth-orange accent
             let accent: Hsla = rgb(0xf97316).into();
             Self {
@@ -80,12 +90,80 @@ impl UiPalette {
                 success: rgb(0x16a34a).into(),
                 danger: rgb(0xdc2626).into(),
             }
+        };
+
+        if let Some((r, g, b)) = custom_accent {
+            let accent = accent_to_hsla((r, g, b));
+            let hover_l = if is_dark {
+                (accent.l + 0.08).min(0.88)
+            } else {
+                (accent.l - 0.08).max(0.15)
+            };
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p.accent = accent;
+            p.accent_hover = hsla(accent.h, accent.s, hover_l, accent.a);
+            p.accent_soft = accent.opacity(if is_dark { 0.14 } else { 0.11 });
+            p.accent_fg = if luminance > 0.62 {
+                rgb(0x101828).into()
+            } else {
+                rgb(0xffffff).into()
+            };
         }
+
+        p
     }
 }
 
+/// Convert a portal `accent-color` `(r, g, b)` tuple (`0.0..=1.0`) to GPUI `Hsla`.
+pub fn accent_to_hsla((r, g, b): (f64, f64, f64)) -> Hsla {
+    let rgba = gpui_kit::Rgba {
+        r: r.clamp(0.0, 1.0) as f32,
+        g: g.clamp(0.0, 1.0) as f32,
+        b: b.clamp(0.0, 1.0) as f32,
+        a: 1.0,
+    };
+    rgba.into()
+}
+
+/// Format a portal `accent-color` `(r, g, b)` tuple (`0.0..=1.0`) as `#RRGGBB`.
+pub fn accent_to_hex((r, g, b): (f64, f64, f64)) -> String {
+    let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", to_u8(r), to_u8(g), to_u8(b))
+}
+
+/// Return the currently active `UiPalette` (including dynamic system accent if enabled).
+pub fn active_palette(cx: &App) -> UiPalette {
+    cx.try_global::<ActivePalette>()
+        .map(|g| g.0)
+        .unwrap_or_else(|| UiPalette::for_mode(cx.theme().is_dark()))
+}
+
+/// Resolve and apply theme mode + optional system accent from `AppSettings`.
+pub fn sync_theme(
+    settings: &AppSettings,
+    system_dark: Option<bool>,
+    system_accent: Option<(f64, f64, f64)>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let dark = settings
+        .effective_theme_mode()
+        .resolve_dark(system_dark, settings.dark_mode);
+    let accent = if settings.use_system_accent {
+        system_accent
+    } else {
+        None
+    };
+    apply_theme_with_accent(dark, accent, window, cx);
+}
+
 /// Apply our dark/light mode and tune GPUI Kit's global theme colors to match `UiPalette`.
-pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme_with_accent(
+    dark: bool,
+    custom_accent: Option<(f64, f64, f64)>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let mode = if dark {
         ThemeMode::Dark
     } else {
@@ -93,7 +171,8 @@ pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     };
     Theme::change(mode, window, cx);
 
-    let p = UiPalette::for_mode(dark);
+    let p = UiPalette::for_theme(dark, custom_accent);
+    cx.set_global(ActivePalette(p));
     Theme::update(cx, |theme| {
         // Surface & chrome tokens
         theme.colors.background = p.canvas_bg;

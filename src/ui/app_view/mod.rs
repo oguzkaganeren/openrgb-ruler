@@ -24,13 +24,16 @@ use gpui_kit::{
 
 use crate::app_state;
 use crate::autostart;
-use crate::config::AppSettings;
+use crate::config::{AppSettings, ThemePreference};
 use crate::model::{
     DeviceTarget, RgbAction, RgbDevice, Rule, Trigger, WallpaperColorMode, ZoneTarget,
     default_flow_fps, default_flow_speed_ms,
 };
 use crate::openrgb;
-use crate::ui::palette::{UiPalette, ambient_color, apply_theme, device_icon, micro_label, segmented_tabs};
+use crate::ui::palette::{
+    UiPalette, accent_to_hex, accent_to_hsla, active_palette, ambient_color, device_icon,
+    micro_label, segmented_tabs, sync_theme,
+};
 use crate::ui::rule_editor::{RuleEditorEvent, RuleEditorView};
 use crate::ui::state::{
     AppStore, execute_action_async, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast,
@@ -567,7 +570,7 @@ impl AppView {
     }
 
     pub(super) fn palette(&self, cx: &App) -> UiPalette {
-        UiPalette::for_mode(cx.theme().is_dark())
+        active_palette(cx)
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -664,9 +667,17 @@ impl AppView {
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next_dark = !cx.theme().is_dark();
-                                    apply_theme(next_dark, Some(window), cx);
-                                    let mut s = this.store.read(cx).settings.clone();
+                                    let (mut s, sys_dark, sys_accent) = {
+                                        let store = this.store.read(cx);
+                                        (store.settings.clone(), store.system_dark, store.system_accent)
+                                    };
                                     s.dark_mode = next_dark;
+                                    s.theme_mode = Some(if next_dark {
+                                        ThemePreference::Dark
+                                    } else {
+                                        ThemePreference::Light
+                                    });
+                                    sync_theme(&s, sys_dark, sys_accent, Some(window), cx);
                                     save_settings_async(this.store.clone(), s, cx);
                                 })),
                         ),

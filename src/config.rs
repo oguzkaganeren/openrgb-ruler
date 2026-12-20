@@ -37,12 +37,39 @@ fn default_wallpaper_poll_ms() -> u64 {
     1500
 }
 
+/// User preference for light/dark appearance.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    System,
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemePreference {
+    pub fn resolve_dark(self, system_dark: Option<bool>, fallback_dark: bool) -> bool {
+        match self {
+            ThemePreference::System => system_dark.unwrap_or(fallback_dark),
+            ThemePreference::Dark => true,
+            ThemePreference::Light => false,
+        }
+    }
+}
+
 /// Persistent user preferences saved at `~/.config/openrgb-ruler/settings.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    /// Optional explicit theme mode (`"system"`, `"dark"`, `"light"`).
+    /// When absent (legacy v1–v3.3 configs), falls back to `dark_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<ThemePreference>,
+    /// Use the desktop portal's `org.freedesktop.appearance` → `accent-color` when available.
+    #[serde(default)]
+    pub use_system_accent: bool,
     #[serde(default = "default_host")]
     pub openrgb_host: String,
     #[serde(default = "default_port")]
@@ -63,10 +90,22 @@ pub struct AppSettings {
     pub desktop_notifications: bool,
 }
 
+impl AppSettings {
+    pub fn effective_theme_mode(&self) -> ThemePreference {
+        self.theme_mode.unwrap_or(if self.dark_mode {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        })
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            theme_mode: Some(ThemePreference::Dark),
+            use_system_accent: false,
             openrgb_host: default_host(),
             openrgb_port: default_port(),
             wallpaper_mode: WallpaperColorMode::Vibrant,
@@ -326,9 +365,28 @@ mod tests {
         fs::write(&path, r#"{"dark_mode": false, "openrgb_port": 7000}"#).unwrap();
         let partial = load_settings_from(&path);
         assert!(!partial.dark_mode);
+        assert_eq!(partial.effective_theme_mode(), ThemePreference::Light);
+        assert!(!partial.use_system_accent);
         assert_eq!(partial.openrgb_port, 7000);
         assert_eq!(partial.openrgb_host, "127.0.0.1");
         assert_eq!(partial.process_poll_ms, 1000);
+
+        fs::write(
+            &path,
+            r#"{"dark_mode": true, "theme_mode": "system", "use_system_accent": true}"#,
+        )
+        .unwrap();
+        let system = load_settings_from(&path);
+        assert_eq!(system.effective_theme_mode(), ThemePreference::System);
+        assert!(system.use_system_accent);
+        assert_eq!(
+            ThemePreference::System.resolve_dark(Some(false), true),
+            false
+        );
+        assert_eq!(
+            ThemePreference::System.resolve_dark(None, true),
+            true
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

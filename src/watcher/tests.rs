@@ -268,3 +268,20 @@ fn parses_hyprland_and_sway_active_window_json() {
         Some("main.rs - OpenRGB Ruler".into())
     );
 }
+
+#[test]
+fn parses_portal_color_scheme_and_accent_color() {
+    assert_eq!(color_scheme_to_dark(Some(1)), Some(true));
+    assert_eq!(color_scheme_to_dark(Some(2)), Some(false));
+    assert_eq!(color_scheme_to_dark(Some(0)), None);
+    assert_eq!(color_scheme_to_dark(None), None);
+
+    let tuple = zbus::Variant::from((0.2f64, 0.6f64, 1.5f64));
+    assert_eq!(parse_accent_color_value(&tuple), Some((0.2, 0.6, 1.0)));
+
+    let nested = zbus::Variant::Variant(Box::new(zbus::Variant::from((0.1f64, 0.2f64, 0.3f64))));
+    assert_eq!(parse_accent_color_value(&nested), Some((0.1, 0.2, 0.3)));
+
+    let invalid = zbus::Variant::from((f64::NAN, 0.2f64, 0.3f64));
+    assert_eq!(parse_accent_color_value(&invalid), None);
+}

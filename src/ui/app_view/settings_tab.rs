@@ -114,14 +114,36 @@ impl AppView {
         self.set_wp_poll_input.update(cx, |i, cx| {
             i.set_value(def.wallpaper_poll_ms.to_string(), window, cx)
         });
-        apply_theme(true, Some(window), cx);
+        let (sys_dark, sys_accent) = {
+            let store = self.store.read(cx);
+            (store.system_dark, store.system_accent)
+        };
+        sync_theme(&def, sys_dark, sys_accent, Some(window), cx);
         save_settings_async(self.store.clone(), def, cx);
         push_toast(window, "Settings reset to defaults", false, cx);
     }
 
     pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(cx);
-        let is_dark = p.is_dark;
+        let (theme_mode, use_system_accent, sys_dark, sys_accent) = {
+            let store = self.store.read(cx);
+            (
+                store.settings.effective_theme_mode(),
+                store.settings.use_system_accent,
+                store.system_dark,
+                store.system_accent,
+            )
+        };
+        let theme_tab_idx = match theme_mode {
+            ThemePreference::System => 0,
+            ThemePreference::Dark => 1,
+            ThemePreference::Light => 2,
+        };
+        let sys_theme_note = match sys_dark {
+            Some(true) => "Follow desktop theme (currently Dark)",
+            Some(false) => "Follow desktop theme (currently Light)",
+            None => "Follow desktop theme, or choose Dark / Light",
+        };
         let wp_mode_idx = match self.quick_wallpaper_mode {
             WallpaperColorMode::Vibrant => 0,
             WallpaperColorMode::Dominant => 1,
@@ -260,27 +282,44 @@ impl AppView {
                                                         div()
                                                             .text_xs()
                                                             .text_color(p.text_muted)
-                                                            .child("Switch between obsidian dark and crisp light"),
+                                                            .child(sys_theme_note),
                                                     ),
                                             )
                                             .child(
                                                 segmented_tabs(
                                                     "settings-theme-tabs",
-                                                    ["Dark", "Light"],
-                                                    usize::from(!is_dark),
+                                                    ["System", "Dark", "Light"],
+                                                    theme_tab_idx,
                                                     p,
                                                     {
                                                         let this = cx.entity().clone();
                                                         move |ix, window, cx| {
-                                                            let dark = ix == 0;
-                                                            apply_theme(dark, Some(window), cx);
+                                                            let mode = match ix {
+                                                                0 => ThemePreference::System,
+                                                                1 => ThemePreference::Dark,
+                                                                _ => ThemePreference::Light,
+                                                            };
                                                             this.update(cx, |this, cx| {
-                                                                let mut s = this
-                                                                    .store
-                                                                    .read(cx)
-                                                                    .settings
-                                                                    .clone();
-                                                                s.dark_mode = dark;
+                                                                let (mut s, sys_dark, sys_accent) = {
+                                                                    let store = this.store.read(cx);
+                                                                    (
+                                                                        store.settings.clone(),
+                                                                        store.system_dark,
+                                                                        store.system_accent,
+                                                                    )
+                                                                };
+                                                                s.theme_mode = Some(mode);
+                                                                s.dark_mode = mode.resolve_dark(
+                                                                    sys_dark,
+                                                                    s.dark_mode,
+                                                                );
+                                                                sync_theme(
+                                                                    &s,
+                                                                    sys_dark,
+                                                                    sys_accent,
+                                                                    Some(window),
+                                                                    cx,
+                                                                );
                                                                 save_settings_async(
                                                                     this.store.clone(),
                                                                     s,
@@ -290,6 +329,87 @@ impl AppView {
                                                         }
                                                     },
                                                 ),
+                                            ),
+                                    )
+                                    .child(Separator::horizontal())
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_4()
+                                            .py_3p5()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_medium()
+                                                            .text_color(p.text)
+                                                            .child("System accent color"),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .when_some(
+                                                                sys_accent,
+                                                                |el, rgb| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .size(px(10.))
+                                                                            .rounded(px(999.))
+                                                                            .bg(accent_to_hsla(rgb))
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                p.border_strong,
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child(match sys_accent {
+                                                                        Some(rgb) => format!(
+                                                                            "Use desktop accent ({})",
+                                                                            accent_to_hex(rgb)
+                                                                        ),
+                                                                        None => "Not reported by your desktop portal (uses default orange)".to_string(),
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("settings-system-accent-switch")
+                                                    .small()
+                                                    .checked(use_system_accent)
+                                                    .on_change(cx.listener(
+                                                        |this, checked: &bool, window, cx| {
+                                                            let (mut s, sys_dark, sys_accent) = {
+                                                                let store = this.store.read(cx);
+                                                                (
+                                                                    store.settings.clone(),
+                                                                    store.system_dark,
+                                                                    store.system_accent,
+                                                                )
+                                                            };
+                                                            s.use_system_accent = *checked;
+                                                            sync_theme(
+                                                                &s,
+                                                                sys_dark,
+                                                                sys_accent,
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                            save_settings_async(
+                                                                this.store.clone(),
+                                                                s,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             ),
                                     )
                                     .child(Separator::horizontal())

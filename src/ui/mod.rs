@@ -38,7 +38,7 @@ pub fn run_app(
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            palette::apply_theme(settings.dark_mode, None, cx);
+            palette::sync_theme(&settings, None, None, None, cx);
 
             let store = cx.new(|_| AppStore::new(rules, settings, tray_handle));
             cx.set_global(GlobalStore(store.clone()));
@@ -126,6 +126,28 @@ pub fn run_app(
                                     s.wallpaper_error = None;
                                     cx.notify();
                                 });
+                            }
+                            WatcherEvent::SystemAppearanceUpdated { dark, accent } => {
+                                let settings = store_c.update(cx, |s, cx| {
+                                    s.system_dark = dark;
+                                    s.system_accent = accent;
+                                    cx.notify();
+                                    s.settings.clone()
+                                });
+                                let active_win = cx.windows().into_iter().next();
+                                if let Some(win) = active_win {
+                                    let _ = win.update(cx, |_, window, cx| {
+                                        palette::sync_theme(
+                                            &settings,
+                                            dark,
+                                            accent,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    });
+                                } else {
+                                    palette::sync_theme(&settings, dark, accent, None, cx);
+                                }
                             }
                         });
                     }

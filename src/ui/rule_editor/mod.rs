@@ -26,7 +26,7 @@ use crate::model::{
     normalize_hex, parse_hex_rgb, parse_time_hhmm, scale_rgb_brightness, zone_display_label,
 };
 use crate::openrgb;
-use crate::ui::palette::{UiPalette, micro_label, segmented_tabs};
+use crate::ui::palette::{UiPalette, active_palette, micro_label, segmented_tabs};
 use crate::ui::state::{
     AppStore, hex_scaled_to_hsla, hex_to_hsla, hsla_to_hex, push_toast, refresh_hardware_async,
     refresh_wallpaper_async, sample_running_processes,
@@ -300,7 +300,7 @@ impl RuleEditorView {
     }
 
     pub(super) fn palette(&self, cx: &App) -> UiPalette {
-        UiPalette::for_mode(cx.theme().is_dark())
+        active_palette(cx)
     }
 
     fn live_action_summary(&self) -> String {
