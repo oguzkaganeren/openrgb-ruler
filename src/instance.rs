@@ -68,6 +68,9 @@ impl InstanceGuard {
                         "SYNC_WALLPAPER" => {
                             let _ = tray_tx.send(TrayCmd::SyncWallpaper);
                         }
+                        "RESUME" => {
+                            let _ = tray_tx.send(TrayCmd::Pause(0));
+                        }
                         "QUIT" => {
                             let _ = tray_tx.send(TrayCmd::Quit);
                             break;
@@ -78,6 +81,15 @@ impl InstanceGuard {
                                 let name = target.trim();
                                 if !name.is_empty() {
                                     let _ = tray_tx.send(TrayCmd::RunRule(name.to_string()));
+                                }
+                            } else if let Some(target) = other.strip_prefix("TOGGLE_RULE ") {
+                                let name = target.trim();
+                                if !name.is_empty() {
+                                    let _ = tray_tx.send(TrayCmd::ToggleRule(name.to_string()));
+                                }
+                            } else if let Some(secs) = other.strip_prefix("PAUSE ") {
+                                if let Ok(s) = secs.trim().parse::<u64>() {
+                                    let _ = tray_tx.send(TrayCmd::Pause(s));
                                 }
                             } else if let Some(grp) = other.strip_prefix("GROUP ") {
                                 let name = grp.trim();

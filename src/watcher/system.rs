@@ -352,6 +352,7 @@ pub(super) fn read_max_hwmon_temp_c(hwmon_root: &std::path::Path) -> Option<u8> 
 }
 
 /// Collect unique `TemperatureAbove` thresholds configured on currently enabled rules.
+#[allow(dead_code)]
 pub(super) fn active_temp_thresholds(rules: &RwLock<Vec<Rule>>) -> Vec<u8> {
     let guard = rules.read().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
@@ -372,13 +373,37 @@ pub(super) async fn temperature_watcher(
     event_tx: UnboundedSender<WatcherEvent>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
-    let mut triggered: HashSet<u8> = HashSet::new();
+    let mut triggered_above: HashSet<u8> = HashSet::new();
+    let mut triggered_below: HashSet<u8> = HashSet::new();
 
     loop {
         interval.tick().await;
-        let thresholds = active_temp_thresholds(&rules);
-        if thresholds.is_empty() {
-            triggered.clear();
+        let (above_thresholds, below_thresholds): (Vec<u8>, Vec<u8>) = {
+            let Ok(guard) = rules.read() else { continue };
+            let mut above = Vec::new();
+            let mut below = Vec::new();
+            for r in guard.iter().filter(|r| r.enabled) {
+                for t in &r.triggers {
+                    match t {
+                        Trigger::TemperatureAbove { threshold_c } => {
+                            if !above.contains(threshold_c) {
+                                above.push(*threshold_c);
+                            }
+                        }
+                        Trigger::TemperatureBelow { threshold_c } => {
+                            if !below.contains(threshold_c) {
+                                below.push(*threshold_c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (above, below)
+        };
+        if above_thresholds.is_empty() && below_thresholds.is_empty() {
+            triggered_above.clear();
+            triggered_below.clear();
             continue;
         }
         let max_temp = tokio::task::spawn_blocking(|| {
@@ -391,12 +416,12 @@ pub(super) async fn temperature_watcher(
             continue;
         };
 
-        // Prune thresholds that are no longer configured.
-        triggered.retain(|t| thresholds.contains(t));
+        triggered_above.retain(|t| above_thresholds.contains(t));
+        triggered_below.retain(|t| below_thresholds.contains(t));
 
-        for threshold_c in thresholds {
+        for threshold_c in above_thresholds {
             if temp_c >= threshold_c {
-                if triggered.insert(threshold_c) {
+                if triggered_above.insert(threshold_c) {
                     evaluate_trigger(
                         &Trigger::TemperatureAbove { threshold_c },
                         &rules,
@@ -405,9 +430,211 @@ pub(super) async fn temperature_watcher(
                     .await;
                 }
             } else if temp_c <= threshold_c.saturating_sub(3) {
-                triggered.remove(&threshold_c);
+                triggered_above.remove(&threshold_c);
             }
         }
+        for threshold_c in below_thresholds {
+            if temp_c <= threshold_c {
+                if triggered_below.insert(threshold_c) {
+                    evaluate_trigger(
+                        &Trigger::TemperatureBelow { threshold_c },
+                        &rules,
+                        &event_tx,
+                    )
+                    .await;
+                }
+            } else if temp_c >= threshold_c.saturating_add(3) {
+                triggered_below.remove(&threshold_c);
+            }
+        }
+    }
+}
+
+// ── Microphone watcher (pactl list source-outputs short) ─────────────────────
+
+fn is_mic_in_use() -> bool {
+    if !crate::util::has_binary("pactl") {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", "source-outputs", "short"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|l| !l.trim().is_empty())
+}
+
+pub(super) async fn mic_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut was_active: Option<bool> = None;
+
+    loop {
+        interval.tick().await;
+        let needed = has_enabled_trigger(&rules, |t| {
+            matches!(t, Trigger::MicActive | Trigger::MicInactive)
+        });
+        if !needed {
+            was_active = None;
+            continue;
+        }
+        let active = tokio::task::spawn_blocking(is_mic_in_use)
+            .await
+            .unwrap_or(false);
+        if let Some(prev) = was_active
+            && prev != active
+        {
+            let ev = if active {
+                Trigger::MicActive
+            } else {
+                Trigger::MicInactive
+            };
+            evaluate_trigger(&ev, &rules, &event_tx).await;
+        }
+        was_active = Some(active);
+    }
+}
+
+// ── Solar watcher (computed sunrise / sunset) ────────────────────────────────
+
+pub(super) async fn solar_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut last_fired_key = String::new();
+
+    loop {
+        let now = Local::now();
+        let has_solar = has_enabled_trigger(&rules, |t| {
+            matches!(t, Trigger::Sunrise { .. } | Trigger::Sunset { .. })
+        });
+        if has_solar {
+            let (lat, lon) = solar_coords();
+            let offset_h = now.offset().local_minus_utc() as f64 / 3600.0;
+            let (sunrise_min, sunset_min) =
+                crate::model::compute_sunrise_sunset_minutes(now.ordinal(), lat, lon, offset_h);
+            let now_min = (now.hour() * 60 + now.minute()) as i32;
+            let date_key = now.format("%Y-%m-%d").to_string();
+
+            let offsets: Vec<(bool, i16)> = {
+                let Ok(guard) = rules.read() else { continue };
+                let mut out = Vec::new();
+                for r in guard.iter().filter(|r| r.enabled) {
+                    for t in &r.triggers {
+                        match t {
+                            Trigger::Sunrise { offset_minutes } => {
+                                let pair = (true, *offset_minutes);
+                                if !out.contains(&pair) {
+                                    out.push(pair);
+                                }
+                            }
+                            Trigger::Sunset { offset_minutes } => {
+                                let pair = (false, *offset_minutes);
+                                if !out.contains(&pair) {
+                                    out.push(pair);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out
+            };
+
+            for (is_sunrise, offset_minutes) in offsets {
+                let base = if is_sunrise { sunrise_min } else { sunset_min } as i32;
+                let target_min = (base + offset_minutes as i32).rem_euclid(1440);
+                if now_min == target_min {
+                    let key = format!("{date_key}:{is_sunrise}:{offset_minutes}");
+                    if key != last_fired_key {
+                        last_fired_key = key;
+                        let ev = if is_sunrise {
+                            Trigger::Sunrise { offset_minutes }
+                        } else {
+                            Trigger::Sunset { offset_minutes }
+                        };
+                        evaluate_trigger(&ev, &rules, &event_tx).await;
+                    }
+                }
+            }
+        }
+
+        let after = Local::now();
+        let wait_ms = millis_until_next_minute(after.second(), after.nanosecond());
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+}
+
+// ── Input / USB / Bluetooth device watcher (/proc/bus/input/devices) ─────────
+
+fn list_input_device_names() -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(text) = std::fs::read_to_string("/proc/bus/input/devices") else {
+        return set;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("N: Name=") {
+            let name = rest.trim().trim_matches('"');
+            if !name.is_empty() {
+                set.insert(name.to_string());
+            }
+        }
+    }
+    set
+}
+
+pub(super) async fn device_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    let mut prev: Option<HashSet<String>> = None;
+
+    loop {
+        interval.tick().await;
+        let needed = has_enabled_trigger(&rules, |t| {
+            matches!(
+                t,
+                Trigger::DeviceConnected { .. } | Trigger::DeviceDisconnected { .. }
+            )
+        });
+        if !needed {
+            prev = None;
+            continue;
+        }
+        let current = tokio::task::spawn_blocking(list_input_device_names)
+            .await
+            .unwrap_or_default();
+        if let Some(ref previous) = prev {
+            for name in current.difference(previous) {
+                evaluate_trigger(
+                    &Trigger::DeviceConnected {
+                        name_pattern: name.clone(),
+                    },
+                    &rules,
+                    &event_tx,
+                )
+                .await;
+            }
+            for name in previous.difference(&current) {
+                evaluate_trigger(
+                    &Trigger::DeviceDisconnected {
+                        name_pattern: name.clone(),
+                    },
+                    &rules,
+                    &event_tx,
+                )
+                .await;
+            }
+        }
+        prev = Some(current);
     }
 }
 

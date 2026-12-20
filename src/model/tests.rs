@@ -140,6 +140,7 @@ fn wallpaper_trigger_and_action_roundtrip() {
         delay_secs: 0,
         cooldown_secs: 0,
         group: None,
+        restore_on_exit: false,
     };
     let encoded = serde_json::to_string(&rule).expect("serialize wallpaper rule");
     let decoded: Rule = serde_json::from_str(&encoded).expect("deserialize wallpaper rule");
@@ -253,4 +254,32 @@ fn rule_conditions_and_options_roundtrip_and_default() {
     let restore = RgbAction::RestorePrevious;
     let enc = serde_json::to_string(&restore).unwrap();
     assert_eq!(serde_json::from_str::<RgbAction>(&enc).unwrap(), restore);
+}
+
+#[test]
+fn solar_circadian_thermal_and_sequence_helpers() {
+    let (rise, set) = compute_sunrise_sunset_minutes(172, 41.0, 29.0, 3.0);
+    // Summer solstice in Istanbul: sunrise ~05:30, sunset ~20:40
+    assert!((300..=390).contains(&rise), "unexpected sunrise min: {rise}");
+    assert!((1180..=1300).contains(&set), "unexpected sunset min: {set}");
+
+    let night = circadian_rgb_for_minute(60);
+    let noon = circadian_rgb_for_minute(780);
+    assert!(night.0 > night.2, "night should be warmer than cool");
+    assert!(noon.2 >= noon.0, "noon should be cooler daylight");
+
+    let cool = temperature_to_rgb(35.0);
+    let hot = temperature_to_rgb(85.0);
+    assert!(cool.2 > cool.0);
+    assert!(hot.0 > hot.2);
+
+    let seq = RgbAction::Sequence {
+        steps: vec![SequenceStep {
+            action: Box::new(RgbAction::Dim { percent: 40 }),
+            delay_ms: 250,
+        }],
+    };
+    let json = serde_json::to_string(&seq).unwrap();
+    let decoded: RgbAction = serde_json::from_str(&json).unwrap();
+    assert_eq!(seq, decoded);
 }

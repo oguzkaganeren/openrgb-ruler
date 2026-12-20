@@ -514,6 +514,7 @@ pub(super) async fn theme_watcher(
             parse_accent_color_value(&val)
         });
 
+    openrgb::set_system_accent_rgb(prev_accent);
     let _ = event_tx.send(WatcherEvent::SystemAppearanceUpdated {
         dark: color_scheme_to_dark(prev_scheme),
         accent: prev_accent,
@@ -552,6 +553,7 @@ pub(super) async fn theme_watcher(
                     continue;
                 }
                 prev_accent = accent;
+                openrgb::set_system_accent_rgb(prev_accent);
                 let _ = event_tx.send(WatcherEvent::SystemAppearanceUpdated {
                     dark: color_scheme_to_dark(prev_scheme),
                     accent: prev_accent,
@@ -640,4 +642,51 @@ pub(super) async fn media_watcher(
         }
         was_playing = Some(playing);
     }
+}
+
+// ── DBus: Desktop Notifications monitor (org.freedesktop.Notifications) ──────
+
+pub(super) async fn notification_watcher(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let monitoring = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.Monitoring",
+    )
+    .await?;
+    let rules_match = vec!["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"];
+    if monitoring.call_noreply("BecomeMonitor", &(rules_match, 0u32)).await.is_err() {
+        // Bus policy may disallow BecomeMonitor; stay dormant without noisy retries.
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    }
+
+    let mut stream = zbus::MessageStream::from(&conn);
+    while let Some(msg) = stream.next().await {
+        let Ok(msg) = msg else { continue };
+        let has_rule = has_enabled_trigger(&rules, |t| {
+            matches!(t, Trigger::NotificationReceived { .. })
+        });
+        if !has_rule {
+            continue;
+        }
+        // Notify signature starts with (app_name: String, replaces_id: u32, ...)
+        let body = msg.body();
+        if let Ok((app_name,)) = body.deserialize::<(String,)>() {
+            evaluate_trigger(
+                &Trigger::NotificationReceived {
+                    app_pattern: app_name,
+                },
+                &rules,
+                &event_tx,
+            )
+            .await;
+        }
+    }
+    Ok(())
 }

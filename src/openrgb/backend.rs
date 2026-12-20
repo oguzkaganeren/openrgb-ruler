@@ -615,10 +615,36 @@ impl OpenRgbBackend {
                     &saved_sizes,
                 )
             }
+            RgbAction::Dim { percent } => {
+                let p = (*percent).clamp(1, 100);
+                let resolved = resolve_targets(client, target)?;
+                for &dev_id in &resolved.whole_devices {
+                    let ctrl = client.request_controller_data(dev_id)?;
+                    let ctrl = maybe_restore_saved_zone_sizes(client, dev_id, ctrl, &saved_sizes)?;
+                    if !ctrl.led_colors.is_empty() {
+                        let scaled: Vec<[u8; 4]> = ctrl
+                            .led_colors
+                            .iter()
+                            .map(|c| {
+                                let (r, g, b) = scale_rgb_brightness(c[0], c[1], c[2], p);
+                                [r, g, b, c[3]]
+                            })
+                            .collect();
+                        client.update_leds_slice(dev_id, &scaled)?;
+                    }
+                }
+                client.flush()?;
+                Ok(())
+            }
             RgbAction::Breathe { .. }
             | RgbAction::GradientWave { .. }
             | RgbAction::BatteryGradient { .. }
-            | RgbAction::AmbientSync { .. } => Ok(()),
+            | RgbAction::AmbientSync { .. }
+            | RgbAction::ThermalGradient { .. }
+            | RgbAction::CircadianTemp { .. }
+            | RgbAction::MatchAccentColor { .. }
+            | RgbAction::Sequence { .. }
+            | RgbAction::AudioReactive { .. } => Ok(()),
             }
         });
         if result.is_ok()

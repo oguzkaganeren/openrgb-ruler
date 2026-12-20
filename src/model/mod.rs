@@ -114,6 +114,18 @@ pub enum RuleCondition {
         #[serde(default, skip_serializing_if = "is_default_match_mode")]
         match_mode: ProcessMatchMode,
     },
+    /// Match only when on battery (`on_battery: true`) or on AC power (`on_battery: false`).
+    PowerSource { on_battery: bool },
+    /// Match only when battery percentage is above (`above: true`) or at/below (`above: false`) `threshold`.
+    BatteryLevel {
+        above: bool,
+        #[serde(default = "default_battery_threshold")]
+        threshold: u8,
+    },
+    /// Match only on selected weekdays (`0=Sun..=6=Sat`; empty = every day).
+    DayOfWeek { days: Vec<u8> },
+    /// Match only when at least one rule in `group` is enabled.
+    ActiveGroup { group: String },
 }
 
 impl RuleCondition {
@@ -134,6 +146,30 @@ impl RuleCondition {
                     format!("{process_name} ({}) {state}", match_mode.label())
                 }
             }
+            RuleCondition::PowerSource { on_battery: true } => "On battery".to_string(),
+            RuleCondition::PowerSource { on_battery: false } => "On AC power".to_string(),
+            RuleCondition::BatteryLevel { above: true, threshold } => {
+                format!("Battery > {threshold}%")
+            }
+            RuleCondition::BatteryLevel { above: false, threshold } => {
+                format!("Battery ≤ {threshold}%")
+            }
+            RuleCondition::DayOfWeek { days } => {
+                if days.is_empty() || days.len() == 7 {
+                    "Every day".to_string()
+                } else {
+                    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                    let mut sorted = days.clone();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    let list: Vec<&str> = sorted
+                        .iter()
+                        .filter_map(|&d| NAMES.get(d as usize).copied())
+                        .collect();
+                    format!("Days: {}", list.join(", "))
+                }
+            }
+            RuleCondition::ActiveGroup { group } => format!("Group active: {group}"),
         }
     }
 }
@@ -317,6 +353,9 @@ pub struct Rule {
     /// Optional rule set / group name (e.g. `"Gaming"`, `"Work"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// When `true`, automatically restore previous RGB state when the inverse state trigger occurs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restore_on_exit: bool,
 }
 
 /// Raw deserialization helper — supports old single-`trigger` format and new `triggers` array.
@@ -343,6 +382,8 @@ struct RuleRaw {
     cooldown_secs: u64,
     #[serde(default)]
     group: Option<String>,
+    #[serde(default)]
+    restore_on_exit: bool,
 }
 
 impl From<RuleRaw> for Rule {
@@ -368,6 +409,7 @@ impl From<RuleRaw> for Rule {
                 .group
                 .map(|g| g.trim().to_string())
                 .filter(|g| !g.is_empty()),
+            restore_on_exit: raw.restore_on_exit,
         }
     }
 }
@@ -430,6 +472,42 @@ pub enum Trigger {
         #[serde(default, skip_serializing_if = "is_default_match_mode")]
         match_mode: ProcessMatchMode,
     },
+    /// Fired when a microphone capture stream becomes active (PipeWire/PulseAudio).
+    MicActive,
+    /// Fired when all microphone capture streams become inactive.
+    MicInactive,
+    /// Fired when the highest detected `/sys/class/hwmon` temperature falls to or below `threshold_c` (°C).
+    TemperatureBelow {
+        #[serde(default = "default_temp_cool_threshold")]
+        threshold_c: u8,
+    },
+    /// Fired at computed local sunrise (with optional offset in minutes).
+    Sunrise {
+        #[serde(default)]
+        offset_minutes: i16,
+    },
+    /// Fired at computed local sunset (with optional offset in minutes).
+    Sunset {
+        #[serde(default)]
+        offset_minutes: i16,
+    },
+    /// Fired when an input/USB/Bluetooth device matching `name_pattern` connects.
+    DeviceConnected { name_pattern: String },
+    /// Fired when an input/USB/Bluetooth device matching `name_pattern` disconnects.
+    DeviceDisconnected { name_pattern: String },
+    /// Fired when a desktop notification (`org.freedesktop.Notifications`) matches `app_pattern`.
+    NotificationReceived {
+        #[serde(default)]
+        app_pattern: String,
+    },
+    /// Fired once when OpenRGB Ruler starts up.
+    SystemStartup,
+    /// Fired when OpenRGB Ruler shuts down (SIGTERM / SIGINT / quit).
+    SystemShutdown,
+}
+
+fn default_temp_cool_threshold() -> u8 {
+    60
 }
 
 impl Trigger {
@@ -504,6 +582,40 @@ impl Trigger {
                     format!("Active Window: {pattern} ({})", match_mode.label())
                 }
             }
+            Trigger::MicActive => "Mic Active (On Air)".to_string(),
+            Trigger::MicInactive => "Mic Inactive".to_string(),
+            Trigger::TemperatureBelow { threshold_c } => format!("Temp ≤ {threshold_c}°C"),
+            Trigger::Sunrise { offset_minutes } => {
+                if *offset_minutes == 0 {
+                    "At Sunrise".to_string()
+                } else if *offset_minutes > 0 {
+                    format!("Sunrise +{offset_minutes}m")
+                } else {
+                    format!("Sunrise {offset_minutes}m")
+                }
+            }
+            Trigger::Sunset { offset_minutes } => {
+                if *offset_minutes == 0 {
+                    "At Sunset".to_string()
+                } else if *offset_minutes > 0 {
+                    format!("Sunset +{offset_minutes}m")
+                } else {
+                    format!("Sunset {offset_minutes}m")
+                }
+            }
+            Trigger::DeviceConnected { name_pattern } => format!("Device Connected: {name_pattern}"),
+            Trigger::DeviceDisconnected { name_pattern } => {
+                format!("Device Disconnected: {name_pattern}")
+            }
+            Trigger::NotificationReceived { app_pattern } => {
+                if app_pattern.trim().is_empty() {
+                    "Any Notification".to_string()
+                } else {
+                    format!("Notification: {app_pattern}")
+                }
+            }
+            Trigger::SystemStartup => "On App Startup".to_string(),
+            Trigger::SystemShutdown => "On App Shutdown".to_string(),
         }
     }
 }
@@ -513,7 +625,7 @@ mod action;
 #[cfg(test)]
 mod tests;
 
-pub use action::{RgbAction, WallpaperColorMode, ZoneColorAssignment};
+pub use action::{RgbAction, SequenceStep, WallpaperColorMode, ZoneColorAssignment};
 
 /// Normalize a hex string (with or without leading `#`) into uppercase 6-char hex.
 pub fn normalize_hex(input: &str) -> Option<String> {
@@ -592,6 +704,78 @@ pub fn parse_time_hhmm(input: &str) -> Option<String> {
         Some(format!("{h:02}:{m:02}"))
     } else {
         None
+    }
+}
+
+/// Compute approximate local sunrise and sunset as minutes since midnight (`0..1440`)
+/// using the NOAA solar declination/hour-angle approximation.
+pub fn compute_sunrise_sunset_minutes(
+    day_of_year: u32,
+    latitude_deg: f64,
+    longitude_deg: f64,
+    utc_offset_hours: f64,
+) -> (u16, u16) {
+    let lat = latitude_deg.clamp(-65.0, 65.0).to_radians();
+    let d = day_of_year.clamp(1, 366) as f64;
+    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (d - 1.0);
+
+    // Equation of time (minutes)
+    let eqtime = 229.18
+        * (0.000075
+            + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+
+    // Solar declination (radians)
+    let decl = 0.006918
+        - 0.399912 * gamma.cos()
+        + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.00148 * (3.0 * gamma).sin();
+
+    // Solar zenith for sunrise/sunset = 90.833°
+    let cos_ha = (90.833_f64.to_radians().cos() / (lat.cos() * decl.cos()))
+        - (lat.tan() * decl.tan());
+    let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
+
+    let sunrise_utc = 720.0 - 4.0 * (longitude_deg + ha_deg) - eqtime;
+    let sunset_utc = 720.0 - 4.0 * (longitude_deg - ha_deg) - eqtime;
+    let offset = utc_offset_hours * 60.0;
+
+    let wrap = |m: f64| -> u16 { m.rem_euclid(1440.0).round() as u16 };
+    (wrap(sunrise_utc + offset), wrap(sunset_utc + offset))
+}
+
+/// Map local minute-of-day (`0..1440`) to a circadian RGB color (warm amber at night → crisp daylight white at noon).
+pub fn circadian_rgb_for_minute(now_minutes: u16) -> (u8, u8, u8) {
+    let m = (now_minutes % 1440) as f32;
+    // Smooth cosine curve peaking at 13:00 (780 min), trough at 01:00 (60 min)
+    let phase = ((m - 780.0) / 1440.0) * 2.0 * std::f32::consts::PI;
+    let daylight = ((phase.cos() + 1.0) * 0.5).clamp(0.0, 1.0);
+    let warm = (255u8, 128u8, 42u8); // ~2700K amber
+    let cool = (235u8, 244u8, 255u8); // ~6000K daylight
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * daylight).round() as u8;
+    (mix(warm.0, cool.0), mix(warm.1, cool.1), mix(warm.2, cool.2))
+}
+
+/// Map a CPU/GPU temperature in °C to a blue (≤35°C) → amber (60°C) → red (≥85°C) RGB gradient.
+pub fn temperature_to_rgb(temp_c: f32) -> (u8, u8, u8) {
+    let t = ((temp_c - 35.0) / 50.0).clamp(0.0, 1.0);
+    if t < 0.5 {
+        let u = t * 2.0;
+        let r = (30.0 + (245.0 - 30.0) * u).round() as u8;
+        let g = (144.0 + (158.0 - 144.0) * u).round() as u8;
+        let b = (255.0 + (11.0 - 255.0) * u).round() as u8;
+        (r, g, b)
+    } else {
+        let u = (t - 0.5) * 2.0;
+        let r = (245.0 + (239.0 - 245.0) * u).round() as u8;
+        let g = (158.0 + (68.0 - 158.0) * u).round() as u8;
+        let b = (11.0 + (68.0 - 11.0) * u).round() as u8;
+        (r, g, b)
     }
 }
 

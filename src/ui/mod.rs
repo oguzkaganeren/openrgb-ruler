@@ -313,6 +313,47 @@ pub fn run_app(
                                     );
                                 }
                             }
+                            TrayCmd::Pause(secs) => {
+                                crate::watcher::set_paused_for_secs(secs);
+                                let msg = if secs == 0 {
+                                    "Automation resumed".to_string()
+                                } else {
+                                    format!("Automation paused for {} min", secs.div_ceil(60))
+                                };
+                                log::info!("{msg}");
+                                if let Some(win) = cx.windows().into_iter().next() {
+                                    let _ = win.update(cx, |_, window, cx| {
+                                        window.push_notification(Notification::success(msg), cx);
+                                    });
+                                }
+                            }
+                            TrayCmd::ToggleRule(query) => {
+                                let handle = store_c.read(cx).rules.clone();
+                                let found = app_state::get_rules(&handle)
+                                    .into_iter()
+                                    .find(|r| {
+                                        r.id == query || r.name.eq_ignore_ascii_case(&query)
+                                    });
+                                if let Some(rule) = found
+                                    && let Ok(Some(next)) =
+                                        app_state::toggle_rule(&handle, &rule.id)
+                                {
+                                    store_c.update(cx, |_, cx| cx.notify());
+                                    let msg = format!(
+                                        "Rule \"{}\" {}",
+                                        rule.name,
+                                        if next { "enabled" } else { "paused" }
+                                    );
+                                    if let Some(win) = cx.windows().into_iter().next() {
+                                        let _ = win.update(cx, |_, window, cx| {
+                                            window.push_notification(
+                                                Notification::success(msg),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                            }
                             TrayCmd::Quit => {
                                 openrgb::shutdown();
                                 cx.quit();

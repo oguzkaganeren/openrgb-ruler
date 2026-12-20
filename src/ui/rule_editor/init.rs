@@ -138,6 +138,26 @@ impl RuleEditorView {
                 default_profile,
                 Vec::new(),
             ),
+            Some(RgbAction::ThermalGradient { percent })
+            | Some(RgbAction::CircadianTemp { percent })
+            | Some(RgbAction::MatchAccentColor { percent })
+            | Some(RgbAction::Dim { percent })
+            | Some(RgbAction::AudioReactive { percent, .. }) => (
+                1,
+                "06B6D4".to_string(),
+                (*percent).clamp(1, 100),
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
+            Some(RgbAction::Sequence { .. }) => (
+                0,
+                "06B6D4".to_string(),
+                100u8,
+                WallpaperColorMode::Vibrant,
+                default_profile,
+                Vec::new(),
+            ),
         };
 
         let (specific_devices, selected_device_ids, selected_zone_targets) =

@@ -30,13 +30,48 @@ pub(super) fn any_process_matches(running: &HashSet<String>, pattern: &str, mode
         .any(|name| matches_process_name(name, pattern, mode))
 }
 
-pub(super) fn conditions_hold(
-    conditions: &[RuleCondition],
+fn read_power_supply_state() -> (Option<bool>, Option<u8>) {
+    let mut on_battery: Option<bool> = None;
+    let mut battery_pct: Option<u8> = None;
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        if name.starts_with("BAT") {
+            if battery_pct.is_none()
+                && let Ok(raw) = std::fs::read_to_string(path.join("capacity"))
+                && let Ok(val) = raw.trim().parse::<u8>()
+            {
+                battery_pct = Some(val.min(100));
+            }
+            if on_battery.is_none()
+                && let Ok(status) = std::fs::read_to_string(path.join("status"))
+            {
+                let s = status.trim();
+                if s.eq_ignore_ascii_case("Discharging") {
+                    on_battery = Some(true);
+                } else if s.eq_ignore_ascii_case("Charging") || s.eq_ignore_ascii_case("Full") {
+                    on_battery = Some(false);
+                }
+            }
+        }
+    }
+    (on_battery, battery_pct)
+}
+
+fn eval_single_condition(
+    cond: &RuleCondition,
     now_min: u16,
+    now_weekday: u8,
     is_locked: bool,
     running_procs: Option<&HashSet<String>>,
+    all_rules: &[Rule],
+    power_state: (Option<bool>, Option<u8>),
 ) -> bool {
-    conditions.iter().all(|cond| match cond {
+    match cond {
         RuleCondition::TimeRange { start, end } => time_in_range(now_min, start, end),
         RuleCondition::SessionLocked { locked } => is_locked == *locked,
         RuleCondition::ProcessRunning {
@@ -48,6 +83,79 @@ pub(super) fn conditions_hold(
                 .is_some_and(|set| any_process_matches(set, process_name, *match_mode));
             found == *running
         }
+        RuleCondition::PowerSource { on_battery } => power_state.0 == Some(*on_battery),
+        RuleCondition::BatteryLevel { above, threshold } => match power_state.1 {
+            Some(pct) if *above => pct > *threshold,
+            Some(pct) => pct <= *threshold,
+            None => false,
+        },
+        RuleCondition::DayOfWeek { days } => days.is_empty() || days.contains(&now_weekday),
+        RuleCondition::ActiveGroup { group } => {
+            let g = group.trim();
+            all_rules.iter().any(|r| {
+                r.enabled
+                    && r.group
+                        .as_deref()
+                        .is_some_and(|rg| rg.eq_ignore_ascii_case(g))
+            })
+        }
+    }
+}
+
+pub(super) fn conditions_hold(
+    conditions: &[RuleCondition],
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+) -> bool {
+    let now_weekday = Local::now().weekday().num_days_from_sunday() as u8;
+    let needs_power = conditions
+        .iter()
+        .any(|c| matches!(c, RuleCondition::PowerSource { .. } | RuleCondition::BatteryLevel { .. }));
+    let power_state = if needs_power {
+        read_power_supply_state()
+    } else {
+        (None, None)
+    };
+    conditions.iter().all(|cond| {
+        eval_single_condition(
+            cond,
+            now_min,
+            now_weekday,
+            is_locked,
+            running_procs,
+            &[],
+            power_state,
+        )
+    })
+}
+
+pub(super) fn conditions_hold_with_rules(
+    conditions: &[RuleCondition],
+    now_min: u16,
+    is_locked: bool,
+    running_procs: Option<&HashSet<String>>,
+    all_rules: &[Rule],
+) -> bool {
+    let now_weekday = Local::now().weekday().num_days_from_sunday() as u8;
+    let needs_power = conditions
+        .iter()
+        .any(|c| matches!(c, RuleCondition::PowerSource { .. } | RuleCondition::BatteryLevel { .. }));
+    let power_state = if needs_power {
+        read_power_supply_state()
+    } else {
+        (None, None)
+    };
+    conditions.iter().all(|cond| {
+        eval_single_condition(
+            cond,
+            now_min,
+            now_weekday,
+            is_locked,
+            running_procs,
+            all_rules,
+            power_state,
+        )
     })
 }
 
@@ -65,7 +173,7 @@ pub(super) fn select_matching_rules(
         if !r.enabled || !r.triggers.iter().any(|t| triggers_match(t, event)) {
             continue;
         }
-        if !conditions_hold(&r.conditions, now_min, is_locked, running_procs) {
+        if !conditions_hold_with_rules(&r.conditions, now_min, is_locked, running_procs, rules) {
             continue;
         }
         if r.cooldown_secs > 0
@@ -111,21 +219,27 @@ pub(super) fn first_failing_condition(
     now_min: u16,
     is_locked: bool,
     running_procs: Option<&HashSet<String>>,
+    all_rules: &[Rule],
 ) -> Option<String> {
+    let now_weekday = Local::now().weekday().num_days_from_sunday() as u8;
+    let needs_power = conditions
+        .iter()
+        .any(|c| matches!(c, RuleCondition::PowerSource { .. } | RuleCondition::BatteryLevel { .. }));
+    let power_state = if needs_power {
+        read_power_supply_state()
+    } else {
+        (None, None)
+    };
     for cond in conditions {
-        let ok = match cond {
-            RuleCondition::TimeRange { start, end } => time_in_range(now_min, start, end),
-            RuleCondition::SessionLocked { locked } => is_locked == *locked,
-            RuleCondition::ProcessRunning {
-                process_name,
-                running,
-                match_mode,
-            } => {
-                let found = running_procs
-                    .is_some_and(|set| any_process_matches(set, process_name, *match_mode));
-                found == *running
-            }
-        };
+        let ok = eval_single_condition(
+            cond,
+            now_min,
+            now_weekday,
+            is_locked,
+            running_procs,
+            all_rules,
+            power_state,
+        );
         if !ok {
             return Some(cond.label());
         }
@@ -154,7 +268,7 @@ pub(super) fn simulate_trigger_with_state(
         } else if !r.enabled {
             SimulationOutcome::Disabled
         } else if let Some(reason) =
-            first_failing_condition(&r.conditions, now_min, is_locked, running_procs)
+            first_failing_condition(&r.conditions, now_min, is_locked, running_procs, rules)
         {
             SimulationOutcome::ConditionFailed(reason)
         } else if r.cooldown_secs > 0
@@ -286,6 +400,10 @@ pub(super) async fn evaluate_trigger(
         return;
     }
 
+    if is_paused() && !matches!(event, Trigger::SystemShutdown) {
+        return;
+    }
+
     let snapshot = {
         let Ok(guard) = rules.read() else { return };
         guard.clone()
@@ -332,9 +450,32 @@ pub(super) async fn evaluate_trigger(
         list
     };
 
+    // Automatic restore_on_exit when an inverse state trigger fires and no explicit rule matched it.
+    let exit_restore_rule = if matched.is_empty() {
+        snapshot.iter().find(|r| {
+            r.enabled
+                && r.restore_on_exit
+                && r.triggers.iter().any(|t| is_inverse_trigger(t, event))
+        })
+    } else {
+        None
+    };
+
     let trigger_label = event.label();
     let force_mode = matches!(event, Trigger::Resume);
-    let allow_delay = !matches!(event, Trigger::Suspend);
+    let allow_delay = !matches!(event, Trigger::Suspend | Trigger::SystemShutdown);
+
+    if let Some(exit_rule) = exit_restore_rule {
+        run_matched_rule(
+            format!("{} (Exit Restore)", exit_rule.name),
+            RgbAction::RestorePrevious,
+            exit_rule.device_target.clone(),
+            trigger_label.clone(),
+            force_mode,
+            event_tx.clone(),
+        )
+        .await;
+    }
 
     for item in matched {
         if allow_delay && item.delay_secs > 0 {
@@ -383,6 +524,9 @@ pub(super) async fn reconcile_on_startup(
     event_tx: UnboundedSender<WatcherEvent>,
 ) {
     tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // Fire explicit On App Startup triggers first.
+    evaluate_trigger(&Trigger::SystemStartup, &rules, &event_tx).await;
 
     let snapshot = {
         let Ok(guard) = rules.read() else { return };
@@ -540,6 +684,53 @@ pub(super) fn triggers_match(rule_trigger: &Trigger, event: &Trigger) -> bool {
             rule_time == event_time
                 && (rule_days.is_empty() || event_days.iter().any(|d| rule_days.contains(d)))
         }
+        (Trigger::MicActive, Trigger::MicActive) => true,
+        (Trigger::MicInactive, Trigger::MicInactive) => true,
+        (
+            Trigger::TemperatureBelow { threshold_c: a },
+            Trigger::TemperatureBelow { threshold_c: b },
+        ) => a == b,
+        (Trigger::Sunrise { offset_minutes: a }, Trigger::Sunrise { offset_minutes: b }) => a == b,
+        (Trigger::Sunset { offset_minutes: a }, Trigger::Sunset { offset_minutes: b }) => a == b,
+        (
+            Trigger::DeviceConnected { name_pattern: pat },
+            Trigger::DeviceConnected { name_pattern: dev },
+        )
+        | (
+            Trigger::DeviceDisconnected { name_pattern: pat },
+            Trigger::DeviceDisconnected { name_pattern: dev },
+        ) => {
+            let p = pat.trim().to_ascii_lowercase();
+            p.is_empty() || dev.to_ascii_lowercase().contains(&p)
+        }
+        (
+            Trigger::NotificationReceived { app_pattern: pat },
+            Trigger::NotificationReceived { app_pattern: app },
+        ) => {
+            let p = pat.trim().to_ascii_lowercase();
+            p.is_empty() || app.to_ascii_lowercase().contains(&p)
+        }
+        (Trigger::SystemStartup, Trigger::SystemStartup) => true,
+        (Trigger::SystemShutdown, Trigger::SystemShutdown) => true,
+        _ => false,
+    }
+}
+
+fn is_inverse_trigger(rule_trigger: &Trigger, event: &Trigger) -> bool {
+    match (rule_trigger, event) {
+        (
+            Trigger::ProcessStart {
+                process_name: a,
+                match_mode: ma,
+            },
+            Trigger::ProcessStop {
+                process_name: b,
+                match_mode: mb,
+            },
+        ) => a == b && ma == mb,
+        (Trigger::CameraActive, Trigger::CameraInactive) => true,
+        (Trigger::MicActive, Trigger::MicInactive) => true,
+        (Trigger::MediaPlaying, Trigger::MediaPaused) => true,
         _ => false,
     }
 }

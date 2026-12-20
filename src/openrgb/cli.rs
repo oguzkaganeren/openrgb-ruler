@@ -289,7 +289,13 @@ pub(super) fn action_to_args(action: &RgbAction) -> Vec<String> {
         | RgbAction::Breathe { .. }
         | RgbAction::GradientWave { .. }
         | RgbAction::BatteryGradient { .. }
-        | RgbAction::AmbientSync { .. } => Vec::new(),
+        | RgbAction::AmbientSync { .. }
+        | RgbAction::ThermalGradient { .. }
+        | RgbAction::CircadianTemp { .. }
+        | RgbAction::MatchAccentColor { .. }
+        | RgbAction::Dim { .. }
+        | RgbAction::Sequence { .. }
+        | RgbAction::AudioReactive { .. } => Vec::new(),
         RgbAction::SetMode {
             mode_name,
             hex,

@@ -384,6 +384,7 @@ impl AppView {
                                                                     delay_secs: 0,
                                                                     cooldown_secs: 0,
                                                                     group: None,
+                                                                    restore_on_exit: false,
                                                                 };
                                                                 RuleEditorView::open_draft_in_sheet(
                                                                     s_rule.clone(),

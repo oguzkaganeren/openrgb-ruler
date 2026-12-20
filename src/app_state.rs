@@ -301,6 +301,7 @@ mod tests {
             delay_secs: 0,
             cooldown_secs: 0,
             group: None,
+            restore_on_exit: false,
         };
         let mut existing = vec![make("same-id", "First")];
         let payload = serde_json::to_string(&vec![make("same-id", "Imported")]).unwrap();
@@ -331,6 +332,7 @@ mod tests {
             delay_secs: 0,
             cooldown_secs: 0,
             group: group.map(ToString::to_string),
+            restore_on_exit: false,
         };
         let mut rules = vec![
             make("global", None, true),

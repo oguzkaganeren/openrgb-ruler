@@ -144,6 +144,7 @@ fn minutes_since_schedule_and_multi_rule_selection() {
         delay_secs: 0,
         cooldown_secs: cooldown,
         group: None,
+        restore_on_exit: false,
     };
 
     let now = Instant::now();
@@ -213,6 +214,7 @@ fn simulate_trigger_reports_all_outcomes() {
         delay_secs: 0,
         cooldown_secs: cooldown,
         group: None,
+        restore_on_exit: false,
     };
     let now = Instant::now();
     let mut last = HashMap::new();

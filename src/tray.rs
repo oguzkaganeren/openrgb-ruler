@@ -49,6 +49,8 @@ pub enum TrayCmd {
     ActivateGroup(String),
     LoadProfile(String),
     SetColor { hex: String, percent: u8 },
+    Pause(u64),
+    ToggleRule(String),
     Quit,
 }
 
@@ -202,6 +204,37 @@ impl ksni::Tray for AppTray {
         }
 
         items.extend([
+            SubMenu {
+                label: "Snooze Automation".into(),
+                submenu: vec![
+                    StandardItem {
+                        label: "Pause 15 Minutes".into(),
+                        activate: Box::new(|t: &mut Self| {
+                            let _ = t.sender.send(TrayCmd::Pause(15 * 60));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Pause 1 Hour".into(),
+                        activate: Box::new(|t: &mut Self| {
+                            let _ = t.sender.send(TrayCmd::Pause(60 * 60));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Resume Automation".into(),
+                        activate: Box::new(|t: &mut Self| {
+                            let _ = t.sender.send(TrayCmd::Pause(0));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: format!("Sync to Wallpaper ({})", self.wallpaper_mode_label),
                 activate: Box::new(|t: &mut Self| {

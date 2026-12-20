@@ -58,7 +58,7 @@ impl ThemePreference {
 }
 
 /// Persistent user preferences saved at `~/.config/openrgb-ruler/settings.json`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     #[serde(default = "default_true")]
@@ -88,6 +88,15 @@ pub struct AppSettings {
     pub wallpaper_poll_ms: u64,
     #[serde(default)]
     pub desktop_notifications: bool,
+    /// Optional latitude in degrees for solar sunrise/sunset triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    /// Optional longitude in degrees for solar sunrise/sunset triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    /// Optional localhost HTTP webhook port (disabled when `None` or `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_port: Option<u16>,
 }
 
 impl AppSettings {
@@ -115,6 +124,9 @@ impl Default for AppSettings {
             process_poll_ms: default_process_poll_ms(),
             wallpaper_poll_ms: default_wallpaper_poll_ms(),
             desktop_notifications: false,
+            latitude: None,
+            longitude: None,
+            webhook_port: None,
         }
     }
 }
@@ -289,6 +301,21 @@ pub fn save_zone_size(device_name: &str, zone_name: &str, leds_count: u32) -> Re
     let content = serde_json::to_string_pretty(&map)
         .map_err(|e| format!("Failed to serialize zone sizes: {e}"))?;
     write_file_atomic(&zone_sizes_path(), content.as_bytes())
+}
+
+/// Create a timestamped backup copy of `rules.json` inside `~/.config/openrgb-ruler/backups/`.
+pub fn backup_rules_timestamped() -> Result<PathBuf, String> {
+    let src = rules_path();
+    if !src.exists() {
+        return Err("No rules.json file exists to back up yet.".to_string());
+    }
+    let backup_dir = config_dir().join("backups");
+    fs::create_dir_all(&backup_dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let dest = backup_dir.join(format!("rules-{ts}.json"));
+    let data = fs::read(&src).map_err(|e| format!("Failed to read rules.json: {e}"))?;
+    write_file_atomic(&dest, &data)?;
+    Ok(dest)
 }
 
 #[cfg(test)]

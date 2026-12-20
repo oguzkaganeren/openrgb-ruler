@@ -747,6 +747,7 @@ impl RuleEditorView {
                 let g = self.group_input.read(cx).value().trim().to_string();
                 if g.is_empty() { None } else { Some(g) }
             },
+            restore_on_exit: false,
         };
 
         let rules_handle = self.store.read(cx).rules.clone();

@@ -662,6 +662,118 @@ pub(super) fn read_system_battery_percent() -> Option<u8> {
     None
 }
 
+/// Read the highest temperature in °C from `/sys/class/hwmon/hwmon*/temp*_input`.
+pub(super) fn read_max_hwmon_temp_c() -> Option<f32> {
+    let entries = std::fs::read_dir("/sys/class/hwmon").ok()?;
+    let mut max_temp: Option<f32> = None;
+    for entry in entries.flatten() {
+        let Ok(files) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("temp") && name.ends_with("_input")) {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(file.path())
+                && let Ok(milli) = raw.trim().parse::<i64>()
+            {
+                let c = milli as f32 / 1000.0;
+                if (0.0..=150.0).contains(&c) {
+                    max_temp = Some(max_temp.map_or(c, |m| m.max(c)));
+                }
+            }
+        }
+    }
+    max_temp
+}
+
+/// Lightweight audio-level reactive RGB loop using `parec` (PipeWire/PulseAudio).
+/// Reads raw 16-bit mono PCM chunks from the default monitor sink and maps RMS energy to color/brightness.
+pub(super) fn start_audio_reactive(
+    percent: u8,
+    interval_ms: u32,
+    target: &DeviceTarget,
+    force_mode_update: bool,
+) -> Result<(), String> {
+    if !crate::util::has_binary("parec") {
+        return Err(
+            "Audio Reactive requires `parec` (pulseaudio-utils / pipewire-pulse) in PATH.".into(),
+        );
+    }
+    let my_gen = FLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let interval = Duration::from_millis(interval_ms.clamp(50, 2000) as u64);
+    let target_owned = target.clone();
+    let max_pct = percent.clamp(1, 100);
+
+    thread::spawn(move || {
+        let mut child = match std::process::Command::new("parec")
+            .args([
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--latency-msec=80",
+                "--device=@DEFAULT_MONITOR@",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("Audio Reactive failed to start parec: {e}");
+                return;
+            }
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        FLOW_ACTIVE.store(true, Ordering::SeqCst);
+        let mut buf = [0u8; 2048];
+        let mut first = true;
+        while FLOW_GENERATION.load(Ordering::SeqCst) == my_gen {
+            let Ok(n) = stdout.read(&mut buf) else { break };
+            if n < 2 {
+                break;
+            }
+            let mut sum_sq = 0.0_f64;
+            let samples = n / 2;
+            for chunk in buf[..samples * 2].as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(*chunk) as f64 / 32768.0;
+                sum_sq += s * s;
+            }
+            let rms = (sum_sq / samples as f64).sqrt();
+            let level = (rms * 3.5).clamp(0.05, 1.0) as f32;
+            let base = if level < 0.5 {
+                lerp_rgb((34, 211, 238), (168, 85, 247), level * 2.0)
+            } else {
+                lerp_rgb((168, 85, 247), (244, 63, 94), (level - 0.5) * 2.0)
+            };
+            let brightness = (level * max_pct as f32).round().clamp(5.0, 100.0) as u8;
+            let (r, g, b) = scale_rgb_brightness(base.0, base.1, base.2, brightness);
+            let action = RgbAction::SetColor {
+                hex: format_rgb_hex(r, g, b),
+                percent: 100,
+                transition_ms: 0,
+            };
+            if let Ok(mut guard) = backend().lock() {
+                let _ = guard.execute_action_sdk(&action, &target_owned, first && force_mode_update);
+                first = false;
+            }
+            thread::sleep(interval);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if FLOW_GENERATION.load(Ordering::SeqCst) == my_gen {
+            FLOW_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    });
+    Ok(())
+}
+
 /// Parse binary P6 PPM bytes and return the average `(R, G, B)` color.
 pub(super) fn average_rgb_from_ppm(bytes: &[u8]) -> Option<(u8, u8, u8)> {
     if !bytes.starts_with(b"P6") {

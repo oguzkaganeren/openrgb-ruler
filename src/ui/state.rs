@@ -311,6 +311,12 @@ impl AppStore {
                     }
                 }
             }
+            RgbAction::ThermalGradient { .. }
+            | RgbAction::CircadianTemp { .. }
+            | RgbAction::MatchAccentColor { .. }
+            | RgbAction::Dim { .. }
+            | RgbAction::Sequence { .. }
+            | RgbAction::AudioReactive { .. } => {}
         }
         if changed {
             cx.notify();

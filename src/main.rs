@@ -26,7 +26,11 @@ use tokio::sync::mpsc;
 use tray::{AppTray, TrayCmd};
 
 #[cfg(unix)]
-fn spawn_signal_handler(tray_tx: mpsc::UnboundedSender<TrayCmd>) {
+fn spawn_signal_handler(
+    tray_tx: mpsc::UnboundedSender<TrayCmd>,
+    rules: app_state::SharedRules,
+    watcher_tx: mpsc::UnboundedSender<watcher::WatcherEvent>,
+) {
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -54,6 +58,11 @@ fn spawn_signal_handler(tray_tx: mpsc::UnboundedSender<TrayCmd>) {
         };
         log::info!("[signal] Received {sig_name}, shutting down...");
 
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            watcher::fire_shutdown_trigger(rules, watcher_tx),
+        )
+        .await;
         let _ = tokio::task::spawn_blocking(openrgb::shutdown).await;
         let _ = tray_tx.send(TrayCmd::Quit);
 
@@ -63,9 +72,117 @@ fn spawn_signal_handler(tray_tx: mpsc::UnboundedSender<TrayCmd>) {
     });
 }
 
+fn spawn_webhook_server(port: u16, tray_tx: mpsc::UnboundedSender<TrayCmd>, rules: app_state::SharedRules) {
+    let _ = std::thread::Builder::new()
+        .name("openrgb-webhook".to_string())
+        .spawn(move || {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            let addr = ("127.0.0.1", port);
+            let listener = match TcpListener::bind(addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    log::warn!("Webhook HTTP server failed to bind 127.0.0.1:{port}: {e}");
+                    return;
+                }
+            };
+            log::info!("Webhook HTTP API listening on http://127.0.0.1:{port}");
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf) else { continue };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (route, query) = path.split_once('?').unwrap_or((path, ""));
+                let get_param = |key: &str| -> Option<String> {
+                    query.split('&').find_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        if k == key {
+                            Some(v.replace("%20", " ").replace('+', " "))
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                let (status, body) = match route {
+                    "/status" => {
+                        let all = app_state::get_rules(&rules);
+                        let active = all.iter().filter(|r| r.enabled).count();
+                        let paused = watcher::paused_remaining_secs();
+                        (
+                            "200 OK",
+                            format!(
+                                "{{\"active\":{active},\"total\":{},\"paused_secs\":{paused}}}",
+                                all.len()
+                            ),
+                        )
+                    }
+                    "/off" => {
+                        let _ = tray_tx.send(TrayCmd::TurnOffAll);
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    }
+                    "/sync-wallpaper" => {
+                        let _ = tray_tx.send(TrayCmd::SyncWallpaper);
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    }
+                    "/resume" => {
+                        let _ = tray_tx.send(TrayCmd::Pause(0));
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    }
+                    "/pause" => {
+                        let mins = get_param("mins")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(15);
+                        let _ = tray_tx.send(TrayCmd::Pause(mins.saturating_mul(60)));
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    }
+                    "/run" => {
+                        if let Some(name) = get_param("rule").filter(|s| !s.is_empty()) {
+                            let _ = tray_tx.send(TrayCmd::RunRule(name));
+                            ("200 OK", "{\"ok\":true}".to_string())
+                        } else {
+                            ("400 Bad Request", "{\"error\":\"missing rule param\"}".to_string())
+                        }
+                    }
+                    "/group" => {
+                        if let Some(name) = get_param("name").filter(|s| !s.is_empty()) {
+                            let _ = tray_tx.send(TrayCmd::ActivateGroup(name));
+                            ("200 OK", "{\"ok\":true}".to_string())
+                        } else {
+                            ("400 Bad Request", "{\"error\":\"missing name param\"}".to_string())
+                        }
+                    }
+                    "/color" => {
+                        if let Some(hex) = get_param("hex").and_then(|h| normalize_hex(&h)) {
+                            let percent = get_param("brightness")
+                                .and_then(|p| p.parse::<u8>().ok())
+                                .unwrap_or(100)
+                                .clamp(1, 100);
+                            let _ = tray_tx.send(TrayCmd::SetColor { hex, percent });
+                            ("200 OK", "{\"ok\":true}".to_string())
+                        } else {
+                            ("400 Bad Request", "{\"error\":\"invalid hex param\"}".to_string())
+                        }
+                    }
+                    _ => ("404 Not Found", "{\"error\":\"unknown endpoint\"}".to_string()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+}
+
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status                     Show rule counts, groups, and OpenRGB endpoint\n  --list-rules                 List all saved rules and their status\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -239,6 +356,107 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         });
     }
 
+    if args.iter().any(|a| a == "--status") {
+        let (rules, _) = new_shared_rules();
+        let all = app_state::get_rules(&rules);
+        let active = all.iter().filter(|r| r.enabled).count();
+        let groups = app_state::list_groups(&rules);
+        println!("OpenRGB Ruler {}", env!("CARGO_PKG_VERSION"));
+        println!("Rules: {active} / {} active", all.len());
+        if !groups.is_empty() {
+            println!("Groups: {}", groups.join(", "));
+        }
+        println!("OpenRGB endpoint: {}:{}", settings.openrgb_host, settings.openrgb_port);
+        if let Some(port) = settings.webhook_port.filter(|&p| p > 0) {
+            println!("Webhook API: http://127.0.0.1:{port}");
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    if args.iter().any(|a| a == "--list-rules") {
+        let (rules, _) = new_shared_rules();
+        for r in app_state::get_rules(&rules) {
+            let state = if r.enabled { "ON " } else { "OFF" };
+            let grp = r
+                .group
+                .as_deref()
+                .map(|g| format!(" [{g}]"))
+                .unwrap_or_default();
+            println!("[{state}] {}{grp} -> {}", r.name, r.action.summary());
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    if let Some(rule_query) = flag_val("--toggle-rule") {
+        if instance::send_command(&format!("TOGGLE_RULE {rule_query}")).is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+        let (rules, _) = new_shared_rules();
+        let all = app_state::get_rules(&rules);
+        let Some(found) = all
+            .iter()
+            .find(|r| r.id == rule_query || r.name.eq_ignore_ascii_case(&rule_query))
+        else {
+            eprintln!("Error: rule \"{rule_query}\" not found");
+            return Some(ExitCode::FAILURE);
+        };
+        let next_res = app_state::toggle_rule(&rules, &found.id);
+        return Some(match next_res {
+            Ok(Some(next)) => {
+                println!(
+                    "Rule \"{}\" is now {}.",
+                    found.name,
+                    if next { "enabled" } else { "paused" }
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                eprintln!("Error: rule \"{rule_query}\" not found");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
+    if let Some(mins_str) = flag_val("--pause") {
+        let Ok(mins) = mins_str.parse::<u64>() else {
+            eprintln!("Error: invalid minutes value \"{mins_str}\"");
+            return Some(ExitCode::FAILURE);
+        };
+        let secs = mins.saturating_mul(60);
+        if instance::send_command(&format!("PAUSE {secs}")).is_ok() {
+            println!("Paused automation for {mins} minute(s).");
+            return Some(ExitCode::SUCCESS);
+        }
+        eprintln!("Error: no running OpenRGB Ruler instance found.");
+        return Some(ExitCode::FAILURE);
+    }
+
+    if args.iter().any(|a| a == "--resume") {
+        if instance::send_command("RESUME").is_ok() {
+            println!("Resumed automation.");
+            return Some(ExitCode::SUCCESS);
+        }
+        eprintln!("Error: no running OpenRGB Ruler instance found.");
+        return Some(ExitCode::FAILURE);
+    }
+
+    if args.iter().any(|a| a == "--backup") {
+        return Some(match config::backup_rules_timestamped() {
+            Ok(path) => {
+                println!("Backed up rules to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
     if args.iter().any(|a| a == "--sync-wallpaper") {
         if instance::send_command("SYNC_WALLPAPER").is_ok() {
             return Some(ExitCode::SUCCESS);
@@ -270,6 +488,9 @@ fn main() -> ExitCode {
     let settings = config::load_settings();
     openrgb::configure_endpoint(settings.openrgb_host.clone(), settings.openrgb_port);
     watcher::configure_poll_intervals(settings.process_poll_ms, settings.wallpaper_poll_ms);
+    if let (Some(lat), Some(lon)) = (settings.latitude, settings.longitude) {
+        watcher::configure_location(lat, lon);
+    }
     notify::set_enabled(settings.desktop_notifications);
 
     if let Some(code) = try_handle_cli(&settings) {
@@ -316,6 +537,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Some(port) = settings.webhook_port.filter(|&p| p > 0) {
+        spawn_webhook_server(port, tray_tx.clone(), rules.clone());
+    }
+
     // Background Tokio runtime runs all DBus, process, idle, schedule, and signal handlers
     let rules_for_watchers = rules.clone();
     std::thread::spawn(move || {
@@ -325,7 +550,7 @@ fn main() -> ExitCode {
             .expect("failed to build tokio runtime");
         rt.block_on(async move {
             #[cfg(unix)]
-            spawn_signal_handler(tray_tx);
+            spawn_signal_handler(tray_tx, rules_for_watchers.clone(), watcher_tx.clone());
             watcher::start_watchers(rules_for_watchers, watcher_tx);
             std::future::pending::<()>().await
         });

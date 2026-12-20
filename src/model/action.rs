@@ -149,6 +149,53 @@ pub enum RgbAction {
         #[serde(default = "default_ambient_interval_ms")]
         interval_ms: u32,
     },
+    /// Map current CPU/GPU temperature (`/sys/class/hwmon`) to a blue → amber → red gradient.
+    ThermalGradient {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+    },
+    /// Set LED color temperature based on local time of day (warm amber at night, crisp white at midday).
+    CircadianTemp {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+    },
+    /// Match the desktop portal accent color (`org.freedesktop.appearance` → `accent-color`).
+    MatchAccentColor {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+    },
+    /// Scale currently displayed LED colors by `percent` (`1..=100`) without changing their hue.
+    Dim {
+        #[serde(default = "default_dim_percent")]
+        percent: u8,
+    },
+    /// Execute a sequence of RGB actions with optional delays between steps.
+    Sequence {
+        steps: Vec<SequenceStep>,
+    },
+    /// React to audio output level using `parec` (PulseAudio/PipeWire) when available.
+    AudioReactive {
+        #[serde(default = "default_brightness")]
+        percent: u8,
+        #[serde(default = "default_audio_interval_ms")]
+        interval_ms: u32,
+    },
+}
+
+fn default_dim_percent() -> u8 {
+    30
+}
+
+fn default_audio_interval_ms() -> u32 {
+    120
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SequenceStep {
+    pub action: Box<RgbAction>,
+    /// Delay in milliseconds before running the next step.
+    #[serde(default)]
+    pub delay_ms: u64,
 }
 
 impl RgbAction {
@@ -252,6 +299,15 @@ impl RgbAction {
                 percent,
                 interval_ms,
             } => format!("Ambient Sync · {percent}% ({interval_ms}ms)"),
+            RgbAction::ThermalGradient { percent } => format!("Thermal Gradient · {percent}%"),
+            RgbAction::CircadianTemp { percent } => format!("Circadian Temp · {percent}%"),
+            RgbAction::MatchAccentColor { percent } => format!("System Accent · {percent}%"),
+            RgbAction::Dim { percent } => format!("Dim LEDs · {percent}%"),
+            RgbAction::Sequence { steps } => format!("Sequence · {} step(s)", steps.len()),
+            RgbAction::AudioReactive {
+                percent,
+                interval_ms,
+            } => format!("Audio Reactive · {percent}% ({interval_ms}ms)"),
         }
     }
 

@@ -70,6 +70,28 @@ static BACKEND: OnceLock<Mutex<OpenRgbBackend>> = OnceLock::new();
 static CONFIGURED_ENDPOINT: OnceLock<RwLock<(String, u16)>> = OnceLock::new();
 static FLOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYSTEM_ACCENT_RGB: OnceLock<RwLock<Option<(u8, u8, u8)>>> = OnceLock::new();
+
+/// Cache the latest desktop portal accent color (`0.0..=1.0` floats) for `MatchAccentColor`.
+pub fn set_system_accent_rgb(accent: Option<(f64, f64, f64)>) {
+    let cell = SYSTEM_ACCENT_RGB.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = cell.write() {
+        *guard = accent.map(|(r, g, b)| {
+            (
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        });
+    }
+}
+
+pub fn get_system_accent_rgb() -> Option<(u8, u8, u8)> {
+    SYSTEM_ACCENT_RGB
+        .get()
+        .and_then(|c| c.read().ok())
+        .and_then(|g| *g)
+}
 
 /// Stop any active background wallpaper color-flow transition thread.
 pub fn stop_color_flow() {
@@ -236,6 +258,79 @@ fn execute_action_inner(
     } = action
     {
         return start_ambient_sync(*percent, *interval_ms, target, force_mode_update);
+    }
+
+    if let RgbAction::ThermalGradient { percent } = action {
+        let temp_c = read_max_hwmon_temp_c()
+            .ok_or_else(|| "No temperature sensor found under /sys/class/hwmon.".to_string())?;
+        let rgb = crate::model::temperature_to_rgb(temp_c);
+        let scaled = if *percent >= 100 {
+            rgb
+        } else {
+            scale_rgb_brightness(rgb.0, rgb.1, rgb.2, *percent)
+        };
+        let action_color = RgbAction::SetColor {
+            hex: format_rgb_hex(scaled.0, scaled.1, scaled.2),
+            percent: 100,
+            transition_ms: 400,
+        };
+        return execute_action_inner(&action_color, target, force_mode_update);
+    }
+
+    if let RgbAction::CircadianTemp { percent } = action {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        let now_min = (now.hour() * 60 + now.minute()) as u16;
+        let rgb = crate::model::circadian_rgb_for_minute(now_min);
+        let scaled = if *percent >= 100 {
+            rgb
+        } else {
+            scale_rgb_brightness(rgb.0, rgb.1, rgb.2, *percent)
+        };
+        let action_color = RgbAction::SetColor {
+            hex: format_rgb_hex(scaled.0, scaled.1, scaled.2),
+            percent: 100,
+            transition_ms: 600,
+        };
+        return execute_action_inner(&action_color, target, force_mode_update);
+    }
+
+    if let RgbAction::MatchAccentColor { percent } = action {
+        let rgb = get_system_accent_rgb().ok_or_else(|| {
+            "No system accent color received from org.freedesktop.portal.Settings yet.".to_string()
+        })?;
+        let scaled = if *percent >= 100 {
+            rgb
+        } else {
+            scale_rgb_brightness(rgb.0, rgb.1, rgb.2, *percent)
+        };
+        let action_color = RgbAction::SetColor {
+            hex: format_rgb_hex(scaled.0, scaled.1, scaled.2),
+            percent: 100,
+            transition_ms: 300,
+        };
+        return execute_action_inner(&action_color, target, force_mode_update);
+    }
+
+    if let RgbAction::Sequence { steps } = action {
+        if steps.is_empty() {
+            return Err("Sequence action has no steps.".to_string());
+        }
+        for (idx, step) in steps.iter().enumerate() {
+            execute_action_inner(&step.action, target, force_mode_update)?;
+            if step.delay_ms > 0 && idx + 1 < steps.len() {
+                thread::sleep(Duration::from_millis(step.delay_ms.min(60_000)));
+            }
+        }
+        return Ok(());
+    }
+
+    if let RgbAction::AudioReactive {
+        percent,
+        interval_ms,
+    } = action
+    {
+        return start_audio_reactive(*percent, *interval_ms, target, force_mode_update);
     }
 
     let mut guard = backend()

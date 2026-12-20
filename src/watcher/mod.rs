@@ -16,9 +16,61 @@ use crate::openrgb;
 use crate::wallpaper::{self, WallpaperPalette};
 
 static IS_LOCKED: AtomicBool = AtomicBool::new(false);
+static PAUSED_UNTIL_UNIX: AtomicU64 = AtomicU64::new(0);
 static RULE_LAST_FIRED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 static PROCESS_POLL_MS: AtomicU64 = AtomicU64::new(1000);
 static WALLPAPER_POLL_MS: AtomicU64 = AtomicU64::new(1500);
+static SOLAR_COORDS: OnceLock<RwLock<(f64, f64)>> = OnceLock::new();
+
+/// Pause (snooze) automatic rule evaluation for `seconds` from now (`0` clears pause).
+pub fn set_paused_for_secs(seconds: u64) {
+    if seconds == 0 {
+        PAUSED_UNTIL_UNIX.store(0, Ordering::Relaxed);
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PAUSED_UNTIL_UNIX.store(now.saturating_add(seconds), Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub fn clear_pause() {
+    PAUSED_UNTIL_UNIX.store(0, Ordering::Relaxed);
+}
+
+pub fn paused_remaining_secs() -> u64 {
+    let until = PAUSED_UNTIL_UNIX.load(Ordering::Relaxed);
+    if until == 0 {
+        return 0;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    until.saturating_sub(now)
+}
+
+pub fn is_paused() -> bool {
+    paused_remaining_secs() > 0
+}
+
+/// Configure latitude/longitude for sunrise/sunset triggers (degrees).
+pub fn configure_location(latitude: f64, longitude: f64) {
+    let cell = SOLAR_COORDS.get_or_init(|| RwLock::new((41.0082, 28.9784)));
+    if let Ok(mut g) = cell.write() {
+        *g = (latitude.clamp(-65.0, 65.0), longitude.clamp(-180.0, 180.0));
+    }
+}
+
+pub(super) fn solar_coords() -> (f64, f64) {
+    SOLAR_COORDS
+        .get()
+        .and_then(|c| c.read().ok())
+        .map(|g| *g)
+        .unwrap_or((41.0082, 28.9784))
+}
 
 /// Update polling intervals for the `/proc` process watcher and wallpaper fingerprint watcher.
 pub fn configure_poll_intervals(process_ms: u64, wallpaper_ms: u64) {
@@ -104,6 +156,10 @@ fn should_dedup(event: &Trigger) -> bool {
             | Trigger::MediaPaused
             | Trigger::CameraActive
             | Trigger::CameraInactive
+            | Trigger::MicActive
+            | Trigger::MicInactive
+            | Trigger::SystemStartup
+            | Trigger::SystemShutdown
     )
 }
 
@@ -220,7 +276,25 @@ pub fn start_watchers(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSender<W
     tokio::spawn(temperature_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(media_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(camera_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(mic_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(solar_watcher(rules.clone(), event_tx.clone()));
+    tokio::spawn(device_watcher(rules.clone(), event_tx.clone()));
     tokio::spawn(active_window_watcher(rules.clone(), event_tx.clone()));
+    {
+        let r = rules.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            run_with_backoff("Notifications", || notification_watcher(r.clone(), tx.clone())).await;
+        });
+    }
     tokio::spawn(reconcile_on_startup(rules, event_tx));
+}
+
+/// Evaluate `Trigger::SystemShutdown` synchronously-friendly right before app exit.
+pub async fn fire_shutdown_trigger(
+    rules: Arc<RwLock<Vec<Rule>>>,
+    event_tx: UnboundedSender<WatcherEvent>,
+) {
+    evaluate_trigger(&Trigger::SystemShutdown, &rules, &event_tx).await;
 }
 

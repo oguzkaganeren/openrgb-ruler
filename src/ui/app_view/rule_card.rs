@@ -88,6 +88,12 @@ impl AppView {
             }
             RgbAction::BatteryGradient { .. } => (p.accent_soft, IconName::Zap, p.accent),
             RgbAction::AmbientSync { .. } => (p.accent_soft, IconName::Monitor, p.accent),
+            RgbAction::ThermalGradient { .. } => (p.accent_soft, IconName::Activity, p.accent),
+            RgbAction::CircadianTemp { .. } => (p.accent_soft, IconName::Sun, p.accent),
+            RgbAction::MatchAccentColor { .. } => (p.accent_soft, IconName::Palette, p.accent),
+            RgbAction::Dim { .. } => (p.surface_subtle, IconName::Moon, p.text_muted),
+            RgbAction::Sequence { .. } => (p.accent_soft, IconName::Layers, p.accent),
+            RgbAction::AudioReactive { .. } => (p.accent_soft, IconName::Activity, p.accent),
             RgbAction::TurnOff => (p.surface_subtle, IconName::Power, p.text_muted),
         };
 

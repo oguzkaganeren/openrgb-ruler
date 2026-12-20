@@ -22,23 +22,33 @@ Replace manual shell scripts with a modern GUI-configurable rules engine — loc
   - Create, edit, reorder priority (`▲` / `▼`), search, filter (`All` / `Active` / `Paused`), toggle, run immediately, and delete rules (with `AlertDialog` confirmation)
   - Built-in **ColorPicker** (palette grid, HSLA sliders, synced `#RRGGBB` hex input), curated LED presets, brightness scaling slider (`1–100%`), and live base → scaled LED output preview
   - Inline **Test Action** execution with spinner & real OpenRGB feedback
-- **Multi-trigger rules** (10 trigger types):
+- **Multi-trigger rules** (20+ trigger types):
   - Screen lock / unlock (`org.freedesktop.ScreenSaver` + `systemd-logind`)
   - Process start / stop (polls `/proc`, with live running process scan in editor)
   - Session idle timeout / session active
   - System suspend / resume (`PrepareForSleep`)
+  - Power source (`AC` / `Battery`) and battery low threshold (`UPower`)
+  - System theme dark / light (`org.freedesktop.portal.Settings`)
   - Time of day (`HH:MM` with weekday selection)
+  - Computed **Sunrise / Sunset** (with configurable latitude/longitude & minute offset)
   - Desktop wallpaper changed (Waywallen / Wallpaper Engine, KDE Plasma, GNOME, Hyprland `swww`/`hyprpaper`, XFCE, Cinnamon, MATE, `feh`, `nitrogen`, or `OPENRGB_WALLPAPER`)
-  - Hardware temperature above threshold (`/sys/class/hwmon`, with 3°C hysteresis)
+  - Hardware temperature above/below threshold (`/sys/class/hwmon`, with 3°C hysteresis)
   - Media playback state (`MPRIS` Playing / Paused)
   - Camera active / inactive ("On Air" via `/dev/video*`)
-  - Active window class/title match (Hyprland / Sway)
-- **Rule Templates, Groups, Undo/Redo & Dry-Run Simulator** — one-click preset templates, optional rule groups (`Gaming`, `Work`, etc.) switchable from UI or `--group`, 30-step Undo/Redo, dry-run trigger simulator, optional D-Bus desktop notifications, and `All` / `OK` / `Errors` filtering in the Activity tab
+  - Microphone active / inactive (PipeWire / PulseAudio via `pactl`)
+  - Input / USB / Bluetooth device connected / disconnected (`/proc/bus/input/devices`)
+  - Desktop notification received (`org.freedesktop.Notifications` monitor, when allowed by D-Bus)
+  - Active window class/title match (Hyprland / Sway / X11)
+  - App startup / shutdown triggers
+- **Guard conditions & options** — `TimeRange`, `SessionLocked`, `ProcessRunning`, `PowerSource`, `BatteryLevel`, `DayOfWeek`, `ActiveGroup`, plus `stop_on_match`, `run_on_startup`, `delay_secs`, `cooldown_secs`, and automatic `restore_on_exit`
+- **Rule Templates, Groups, Undo/Redo, Snooze & Dry-Run Simulator** — one-click preset templates, optional rule groups (`Gaming`, `Work`, etc.) switchable from UI or `--group`, 30-step Undo/Redo, tray/CLI snooze (`--pause`/`--resume`), dry-run trigger simulator, optional D-Bus desktop notifications, live 16-LED effect preview, and `All` / `OK` / `Errors` filtering in the Activity tab
 - **Multiple RGB actions**:
-  - Turn off LEDs
-  - Set solid color + brightness scaling
+  - Turn off LEDs or `Dim` currently displayed LEDs without changing hue
+  - Set solid color + brightness scaling & smooth fade transitions
   - Per-zone independent RGB color assignments
-  - Match desktop wallpaper colors (**Vibrant**, **Dominant**, multi-zone **Palette**, or smooth animated **Color Flow** transitions across devices & zones) + brightness scaling
+  - Match desktop wallpaper colors (**Vibrant**, **Dominant**, multi-zone **Palette**, or smooth animated **Color Flow**) + brightness scaling
+  - **Match System Accent** (follows `org.freedesktop.portal.Settings` accent color)
+  - **Breathe**, **Gradient Wave**, **Flash**, **Battery Gradient**, **Thermal Gradient**, **Circadian Temp**, **Ambient Sync**, **Audio Reactive** (`parec`), **Sequence** (multi-step chained actions), **Restore Previous**, and hardware **Set Mode**
   - Load an OpenRGB profile
 - **Per-device targeting, Wallpaper Sync & direct hardware control** — target all devices or specific devices/zones, preview and one-click sync LEDs to your active desktop wallpaper, inspect detected hardware, test device/zone colors directly, and apply saved profiles in one click
 - **Live Activity Log & Toast Notifications** — chronological feed of automated rule fires, manual runs, and OpenRGB execution errors
@@ -72,12 +82,18 @@ cargo build --release
 
 # Trigger actions via CLI (forwards to the running instance, or executes directly)
 ./target/release/openrgb-ruler --run-rule "Gaming"
+./target/release/openrgb-ruler --toggle-rule "Gaming"
 ./target/release/openrgb-ruler --group "Work"
 ./target/release/openrgb-ruler --install-service
 ./target/release/openrgb-ruler --profile "Night"
 ./target/release/openrgb-ruler --color 06B6D4 --brightness 80
 ./target/release/openrgb-ruler --sync-wallpaper
 ./target/release/openrgb-ruler --off
+./target/release/openrgb-ruler --pause 60
+./target/release/openrgb-ruler --resume
+./target/release/openrgb-ruler --status
+./target/release/openrgb-ruler --list-rules
+./target/release/openrgb-ruler --backup
 ./target/release/openrgb-ruler --export rules-backup.json
 ./target/release/openrgb-ruler --import rules-backup.json
 ```
