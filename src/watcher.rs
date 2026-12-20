@@ -96,7 +96,6 @@ fn should_dedup(event: &Trigger) -> bool {
             | Trigger::SessionActive
             | Trigger::Suspend
             | Trigger::Resume
-            | Trigger::WallpaperChanged
             | Trigger::PowerAc
             | Trigger::PowerBattery
             | Trigger::ThemeDark
@@ -1419,13 +1418,29 @@ async fn wallpaper_watcher(rules: Arc<RwLock<Vec<Rule>>>, event_tx: UnboundedSen
                 prev_fingerprint = Some(fp);
             }
             Some(prev) if prev == fp => {}
-            Some(_) => {
-                prev_fingerprint = Some(fp);
-                if let Ok(Ok(palette)) =
-                    tokio::task::spawn_blocking(wallpaper::current_wallpaper_palette_fresh).await
+            Some(prev) => {
+                let palette = match tokio::task::spawn_blocking(
+                    wallpaper::current_wallpaper_palette_fresh,
+                )
+                .await
                 {
-                    let _ = event_tx.send(WatcherEvent::WallpaperUpdated(palette));
+                    Ok(Ok(palette)) => palette,
+                    Ok(Err(e)) => {
+                        log::warn!(
+                            "Wallpaper changed (fp={fp}), but palette refresh failed: {e}; will retry"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!("Wallpaper palette refresh task failed: {e}; will retry");
+                        continue;
+                    }
+                };
+                if palette.fingerprint == prev {
+                    continue;
                 }
+                prev_fingerprint = Some(palette.fingerprint.clone());
+                let _ = event_tx.send(WatcherEvent::WallpaperUpdated(palette));
                 evaluate_trigger(&Trigger::WallpaperChanged, &rules, &event_tx).await;
             }
         }
@@ -2090,6 +2105,17 @@ mod tests {
         assert!(!is_duplicate_trigger(
             &Trigger::SystemLock,
             base + TRIGGER_DEDUP_WINDOW + Duration::from_millis(50)
+        ));
+    }
+
+    #[test]
+    fn does_not_deduplicate_rapid_wallpaper_changes() {
+        let base = Instant::now();
+        assert!(!is_duplicate_trigger(&Trigger::WallpaperChanged, base));
+        // Rapid consecutive wallpaper changes are already deduplicated by fingerprint in wallpaper_watcher
+        assert!(!is_duplicate_trigger(
+            &Trigger::WallpaperChanged,
+            base + Duration::from_millis(200)
         ));
     }
 
