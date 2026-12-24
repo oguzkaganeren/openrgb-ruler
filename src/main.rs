@@ -72,6 +72,35 @@ fn spawn_signal_handler(
     });
 }
 
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn spawn_webhook_server(port: u16, tray_tx: mpsc::UnboundedSender<TrayCmd>, rules: app_state::SharedRules) {
     let _ = std::thread::Builder::new()
         .name("openrgb-webhook".to_string())
@@ -101,7 +130,7 @@ fn spawn_webhook_server(port: u16, tray_tx: mpsc::UnboundedSender<TrayCmd>, rule
                     query.split('&').find_map(|pair| {
                         let (k, v) = pair.split_once('=')?;
                         if k == key {
-                            Some(v.replace("%20", " ").replace('+', " "))
+                            Some(percent_decode_query(v))
                         } else {
                             None
                         }
@@ -567,4 +596,17 @@ fn main() -> ExitCode {
     );
     openrgb::shutdown();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_query_handles_utf8_hex_and_malformed_sequences() {
+        assert_eq!(percent_decode_query("Night+Warmth%20Mode"), "Night Warmth Mode");
+        assert_eq!(percent_decode_query("%2306B6D4"), "#06B6D4");
+        assert_eq!(percent_decode_query("Gece%20I%C5%9F%C4%B1%C4%9F%C4%B1"), "Gece Işığı");
+        assert_eq!(percent_decode_query("100%ZZ%2"), "100%ZZ%2");
+    }
 }
