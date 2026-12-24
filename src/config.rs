@@ -107,6 +107,33 @@ impl AppSettings {
             ThemePreference::Light
         })
     }
+
+    pub fn sanitized(mut self) -> Self {
+        if self.openrgb_host.trim().is_empty() {
+            self.openrgb_host = default_host();
+        }
+        if self.openrgb_port == 0 {
+            self.openrgb_port = default_port();
+        }
+        self.wallpaper_brightness = self.wallpaper_brightness.clamp(1, 100);
+        self.flow_fps = self.flow_fps.clamp(1, 60);
+        self.flow_speed_ms = self.flow_speed_ms.clamp(100, 60_000);
+        self.process_poll_ms = self.process_poll_ms.clamp(250, 10_000);
+        self.wallpaper_poll_ms = self.wallpaper_poll_ms.clamp(500, 30_000);
+        if self
+            .latitude
+            .is_some_and(|v| !v.is_finite() || !(-90.0..=90.0).contains(&v))
+        {
+            self.latitude = None;
+        }
+        if self
+            .longitude
+            .is_some_and(|v| !v.is_finite() || !(-180.0..=180.0).contains(&v))
+        {
+            self.longitude = None;
+        }
+        self
+    }
 }
 
 impl Default for AppSettings {
@@ -160,7 +187,8 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     }
     fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+        .map(AppSettings::sanitized)
         .unwrap_or_default()
 }
 
@@ -408,6 +436,39 @@ mod tests {
         assert!(system.use_system_accent);
         assert!(!ThemePreference::System.resolve_dark(Some(false), true));
         assert!(ThemePreference::System.resolve_dark(None, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_sanitize_out_of_range_values() {
+        let dir = temp_test_dir("sanitize");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "openrgb_host": "   ",
+                "openrgb_port": 0,
+                "wallpaper_brightness": 250,
+                "flow_fps": 0,
+                "flow_speed_ms": 5,
+                "process_poll_ms": 10,
+                "wallpaper_poll_ms": 999999,
+                "latitude": 120.0,
+                "longitude": -200.0
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.openrgb_host, "127.0.0.1");
+        assert_eq!(loaded.openrgb_port, 6742);
+        assert_eq!(loaded.wallpaper_brightness, 100);
+        assert_eq!(loaded.flow_fps, 1);
+        assert_eq!(loaded.flow_speed_ms, 100);
+        assert_eq!(loaded.process_poll_ms, 250);
+        assert_eq!(loaded.wallpaper_poll_ms, 30_000);
+        assert_eq!(loaded.latitude, None);
+        assert_eq!(loaded.longitude, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
