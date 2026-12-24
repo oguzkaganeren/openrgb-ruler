@@ -5,10 +5,11 @@ fn autostart_path() -> std::path::PathBuf {
         .join("openrgb-ruler.desktop")
 }
 
-/// Escape an argument for the Freedesktop Desktop Entry `Exec` field.
+/// Escape an argument for the Freedesktop Desktop Entry `Exec` field and systemd `ExecStart`.
 pub fn escape_desktop_exec_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
+    let cleaned: String = arg.chars().filter(|&c| c != '\n' && c != '\r').collect();
+    let needs_quotes = cleaned.is_empty()
+        || cleaned.chars().any(|c| {
             c.is_whitespace()
                 || matches!(
                     c,
@@ -17,16 +18,17 @@ pub fn escape_desktop_exec_arg(arg: &str) -> String {
                 )
         });
     if !needs_quotes {
-        return arg.to_string();
+        return cleaned.replace('%', "%%");
     }
-    let mut out = String::with_capacity(arg.len() + 2);
+    let mut out = String::with_capacity(cleaned.len() + 2);
     out.push('"');
-    for ch in arg.chars() {
+    for ch in cleaned.chars() {
         match ch {
             '\\' | '"' | '`' | '$' => {
                 out.push('\\');
                 out.push(ch);
             }
+            '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
     }
@@ -120,5 +122,14 @@ mod tests {
         let unit = format_systemd_user_service("/usr/bin/openrgb-ruler");
         assert!(unit.contains("ExecStart=/usr/bin/openrgb-ruler --tray"));
         assert!(unit.contains("WantedBy=default.target"));
+
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/100%rgb/bin\nExec=evil"),
+            "/opt/100%%rgb/binExec=evil"
+        );
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/My 100% App/bin"),
+            "\"/opt/My 100%% App/bin\""
+        );
     }
 }
