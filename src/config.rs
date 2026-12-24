@@ -97,6 +97,9 @@ pub struct AppSettings {
     /// Optional localhost HTTP webhook port (disabled when `None` or `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_port: Option<u16>,
+    /// Optional shared secret required as `Authorization: Bearer <token>` or `X-Webhook-Token` on webhook requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_token: Option<String>,
 }
 
 impl AppSettings {
@@ -154,6 +157,7 @@ impl Default for AppSettings {
             latitude: None,
             longitude: None,
             webhook_port: None,
+            webhook_token: None,
         }
     }
 }

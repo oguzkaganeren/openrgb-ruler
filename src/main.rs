@@ -101,7 +101,174 @@ fn percent_decode_query(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn spawn_webhook_server(port: u16, tray_tx: mpsc::UnboundedSender<TrayCmd>, rules: app_state::SharedRules) {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn handle_webhook_request(
+    req: &str,
+    expected_token: Option<&str>,
+    tray_tx: &mpsc::UnboundedSender<TrayCmd>,
+    rules: &app_state::SharedRules,
+) -> (&'static str, &'static str, String) {
+    let mut lines = req.lines();
+    let first_line = lines.next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+
+    let mut has_origin = false;
+    let mut provided_token: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("origin") {
+                has_origin = true;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
+                    provided_token = Some(tok.trim());
+                }
+            } else if name.eq_ignore_ascii_case("x-webhook-token") {
+                provided_token = Some(value);
+            }
+        }
+    }
+
+    if has_origin {
+        return (
+            "403 Forbidden",
+            "",
+            "{\"error\":\"cross-origin requests are not allowed\"}".to_string(),
+        );
+    }
+
+    if let Some(expected) = expected_token.filter(|t| !t.is_empty()) {
+        let authorized = provided_token
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return (
+                "401 Unauthorized",
+                "WWW-Authenticate: Bearer\r\n",
+                "{\"error\":\"unauthorized\"}".to_string(),
+            );
+        }
+    }
+
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let get_param = |key: &str| -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == key {
+                Some(percent_decode_query(v))
+            } else {
+                None
+            }
+        })
+    };
+
+    if route == "/status" {
+        if method != "GET" {
+            return (
+                "405 Method Not Allowed",
+                "Allow: GET\r\n",
+                "{\"error\":\"use GET for /status\"}".to_string(),
+            );
+        }
+        let all = app_state::get_rules(rules);
+        let active = all.iter().filter(|r| r.enabled).count();
+        let paused = watcher::paused_remaining_secs();
+        return (
+            "200 OK",
+            "",
+            format!(
+                "{{\"active\":{active},\"total\":{},\"paused_secs\":{paused}}}",
+                all.len()
+            ),
+        );
+    }
+
+    let is_known_mutating = matches!(
+        route,
+        "/off" | "/sync-wallpaper" | "/resume" | "/pause" | "/run" | "/group" | "/color"
+    );
+    if is_known_mutating && method != "POST" {
+        return (
+            "405 Method Not Allowed",
+            "Allow: POST\r\n",
+            "{\"error\":\"mutating endpoints require POST\"}".to_string(),
+        );
+    }
+
+    let (status, body) = match route {
+        "/off" => {
+            let _ = tray_tx.send(TrayCmd::TurnOffAll);
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        "/sync-wallpaper" => {
+            let _ = tray_tx.send(TrayCmd::SyncWallpaper);
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        "/resume" => {
+            let _ = tray_tx.send(TrayCmd::Pause(0));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        "/pause" => {
+            let mins = get_param("mins")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(15);
+            let _ = tray_tx.send(TrayCmd::Pause(mins.saturating_mul(60)));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        "/run" => {
+            if let Some(name) = get_param("rule").filter(|s| !s.is_empty()) {
+                let _ = tray_tx.send(TrayCmd::RunRule(name));
+                ("200 OK", "{\"ok\":true}".to_string())
+            } else {
+                ("400 Bad Request", "{\"error\":\"missing rule param\"}".to_string())
+            }
+        }
+        "/group" => {
+            if let Some(name) = get_param("name").filter(|s| !s.is_empty()) {
+                let _ = tray_tx.send(TrayCmd::ActivateGroup(name));
+                ("200 OK", "{\"ok\":true}".to_string())
+            } else {
+                ("400 Bad Request", "{\"error\":\"missing name param\"}".to_string())
+            }
+        }
+        "/color" => {
+            if let Some(hex) = get_param("hex").and_then(|h| normalize_hex(&h)) {
+                let percent = get_param("brightness")
+                    .and_then(|p| p.parse::<u8>().ok())
+                    .unwrap_or(100)
+                    .clamp(1, 100);
+                let _ = tray_tx.send(TrayCmd::SetColor { hex, percent });
+                ("200 OK", "{\"ok\":true}".to_string())
+            } else {
+                ("400 Bad Request", "{\"error\":\"invalid hex param\"}".to_string())
+            }
+        }
+        _ => ("404 Not Found", "{\"error\":\"unknown endpoint\"}".to_string()),
+    };
+
+    (status, "", body)
+}
+
+fn spawn_webhook_server(
+    port: u16,
+    token: Option<String>,
+    tray_tx: mpsc::UnboundedSender<TrayCmd>,
+    rules: app_state::SharedRules,
+) {
     let _ = std::thread::Builder::new()
         .name("openrgb-webhook".to_string())
         .spawn(move || {
@@ -123,85 +290,11 @@ fn spawn_webhook_server(port: u16, tray_tx: mpsc::UnboundedSender<TrayCmd>, rule
                 let mut buf = [0u8; 2048];
                 let Ok(n) = stream.read(&mut buf) else { continue };
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let (route, query) = path.split_once('?').unwrap_or((path, ""));
-                let get_param = |key: &str| -> Option<String> {
-                    query.split('&').find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        if k == key {
-                            Some(percent_decode_query(v))
-                        } else {
-                            None
-                        }
-                    })
-                };
-
-                let (status, body) = match route {
-                    "/status" => {
-                        let all = app_state::get_rules(&rules);
-                        let active = all.iter().filter(|r| r.enabled).count();
-                        let paused = watcher::paused_remaining_secs();
-                        (
-                            "200 OK",
-                            format!(
-                                "{{\"active\":{active},\"total\":{},\"paused_secs\":{paused}}}",
-                                all.len()
-                            ),
-                        )
-                    }
-                    "/off" => {
-                        let _ = tray_tx.send(TrayCmd::TurnOffAll);
-                        ("200 OK", "{\"ok\":true}".to_string())
-                    }
-                    "/sync-wallpaper" => {
-                        let _ = tray_tx.send(TrayCmd::SyncWallpaper);
-                        ("200 OK", "{\"ok\":true}".to_string())
-                    }
-                    "/resume" => {
-                        let _ = tray_tx.send(TrayCmd::Pause(0));
-                        ("200 OK", "{\"ok\":true}".to_string())
-                    }
-                    "/pause" => {
-                        let mins = get_param("mins")
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(15);
-                        let _ = tray_tx.send(TrayCmd::Pause(mins.saturating_mul(60)));
-                        ("200 OK", "{\"ok\":true}".to_string())
-                    }
-                    "/run" => {
-                        if let Some(name) = get_param("rule").filter(|s| !s.is_empty()) {
-                            let _ = tray_tx.send(TrayCmd::RunRule(name));
-                            ("200 OK", "{\"ok\":true}".to_string())
-                        } else {
-                            ("400 Bad Request", "{\"error\":\"missing rule param\"}".to_string())
-                        }
-                    }
-                    "/group" => {
-                        if let Some(name) = get_param("name").filter(|s| !s.is_empty()) {
-                            let _ = tray_tx.send(TrayCmd::ActivateGroup(name));
-                            ("200 OK", "{\"ok\":true}".to_string())
-                        } else {
-                            ("400 Bad Request", "{\"error\":\"missing name param\"}".to_string())
-                        }
-                    }
-                    "/color" => {
-                        if let Some(hex) = get_param("hex").and_then(|h| normalize_hex(&h)) {
-                            let percent = get_param("brightness")
-                                .and_then(|p| p.parse::<u8>().ok())
-                                .unwrap_or(100)
-                                .clamp(1, 100);
-                            let _ = tray_tx.send(TrayCmd::SetColor { hex, percent });
-                            ("200 OK", "{\"ok\":true}".to_string())
-                        } else {
-                            ("400 Bad Request", "{\"error\":\"invalid hex param\"}".to_string())
-                        }
-                    }
-                    _ => ("404 Not Found", "{\"error\":\"unknown endpoint\"}".to_string()),
-                };
+                let (status, extra_headers, body) =
+                    handle_webhook_request(&req, token.as_deref(), &tray_tx, &rules);
 
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
@@ -567,7 +660,12 @@ fn main() -> ExitCode {
     };
 
     if let Some(port) = settings.webhook_port.filter(|&p| p > 0) {
-        spawn_webhook_server(port, tray_tx.clone(), rules.clone());
+        spawn_webhook_server(
+            port,
+            settings.webhook_token.clone(),
+            tray_tx.clone(),
+            rules.clone(),
+        );
     }
 
     // Background Tokio runtime runs all DBus, process, idle, schedule, and signal handlers
@@ -608,5 +706,49 @@ mod tests {
         assert_eq!(percent_decode_query("%2306B6D4"), "#06B6D4");
         assert_eq!(percent_decode_query("Gece%20I%C5%9F%C4%B1%C4%9F%C4%B1"), "Gece Işığı");
         assert_eq!(percent_decode_query("100%ZZ%2"), "100%ZZ%2");
+    }
+
+    #[test]
+    fn webhook_blocks_get_mutations_and_cross_origin_and_enforces_token() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rules = std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+
+        let (status, _, _) = handle_webhook_request("GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", None, &tx, &rules);
+        assert_eq!(status, "200 OK");
+
+        let (status, headers, _) = handle_webhook_request("GET /off HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", None, &tx, &rules);
+        assert_eq!(status, "405 Method Not Allowed");
+        assert!(headers.contains("Allow: POST"));
+        assert!(rx.try_recv().is_err());
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /off HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "403 Forbidden");
+        assert!(rx.try_recv().is_err());
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /off HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            Some("secret-token"),
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "401 Unauthorized");
+        assert!(rx.try_recv().is_err());
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /color?hex=FF00AA&brightness=50 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\n\r\n",
+            Some("secret-token"),
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "200 OK");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrayCmd::SetColor { ref hex, percent: 50 }) if hex == "FF00AA"
+        ));
     }
 }

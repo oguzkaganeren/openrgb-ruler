@@ -25,24 +25,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Bump version
         id: version
+        env:
+          BUMP_TYPE: ${{ github.event.inputs.bump }}
         run: |
           CURRENT=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "Current version: $CURRENT"
 
-          MAJOR=$(echo $CURRENT | cut -d. -f1)
-          MINOR=$(echo $CURRENT | cut -d. -f2)
-          PATCH=$(echo $CURRENT | cut -d. -f3)
+          MAJOR=$(echo "$CURRENT" | cut -d. -f1)
+          MINOR=$(echo "$CURRENT" | cut -d. -f2)
+          PATCH=$(echo "$CURRENT" | cut -d. -f3)
 
-          case "${{ github.event.inputs.bump }}" in
+          case "$BUMP_TYPE" in
             major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
             minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
             patch) PATCH=$((PATCH + 1)) ;;
@@ -50,7 +52,7 @@ jobs:
 
           NEW_VERSION="$MAJOR.$MINOR.$PATCH"
           echo "New version: $NEW_VERSION"
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
 
           sed -i "0,/^version = \"[^\"]*\"/{s/^version = \"[^\"]*\"/version = \"$NEW_VERSION\"/}" Cargo.toml
           cargo update --package openrgb-ruler
@@ -72,7 +74,7 @@ jobs:
             build-essential
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
         run: cargo test
@@ -82,35 +84,45 @@ jobs:
 
       - name: Package binary
         id: package
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
           mkdir -p dist/icons
           cp target/release/openrgb-ruler dist/
           cp openrgb-ruler.desktop dist/
           cp icons/32x32.png icons/64x64.png icons/128x128.png icons/icon.png dist/icons/
-          TARBALL="dist/openrgb-ruler-v${{ steps.version.outputs.new_version }}-linux-x86_64.tar.gz"
+          TARBALL="dist/openrgb-ruler-v${NEW_VERSION}-linux-x86_64.tar.gz"
           tar -czf "$TARBALL" -C dist openrgb-ruler openrgb-ruler.desktop icons
-          echo "sha256=$(sha256sum "$TARBALL" | cut -d' ' -f1)" >> $GITHUB_OUTPUT
+          echo "sha256=$(sha256sum "$TARBALL" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Update PKGBUILD
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          TARBALL_SHA256: ${{ steps.package.outputs.sha256 }}
         run: |
-          sed -i "s/^pkgver=.*/pkgver=${{ steps.version.outputs.new_version }}/" PKGBUILD
-          sed -i "s/^sha256sums=.*/sha256sums=('${{ steps.package.outputs.sha256 }}')/" PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${NEW_VERSION}/" PKGBUILD
+          sed -i "s/^sha256sums=.*/sha256sums=('${TARBALL_SHA256}')/" PKGBUILD
 
       - name: Commit and push version bump
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock PKGBUILD
-          git commit -m "chore: release v${{ steps.version.outputs.new_version }}"
-          git push origin HEAD:${{ github.ref_name }}
+          git commit -m "chore: release v${NEW_VERSION}"
+          git push origin "HEAD:${REF_NAME}"
 
       - name: Create and push tag
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
-          git tag -a "v${{ steps.version.outputs.new_version }}" -m "Release v${{ steps.version.outputs.new_version }}"
-          git push origin "v${{ steps.version.outputs.new_version }}"
+          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
+          git push origin "v${NEW_VERSION}"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ steps.version.outputs.new_version }}
           target_commitish: ${{ github.ref_name }}
@@ -143,12 +155,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: v${{ needs.release.outputs.new_version }}
 
       - name: Publish AUR package
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: openrgb-ruler
           pkgbuild: ./PKGBUILD
