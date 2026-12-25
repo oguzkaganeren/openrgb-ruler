@@ -112,12 +112,24 @@ impl AppSettings {
     }
 
     pub fn sanitized(mut self) -> Self {
-        if self.openrgb_host.trim().is_empty() {
+        let host = self.openrgb_host.trim();
+        if host.is_empty() {
             self.openrgb_host = default_host();
+        } else if host.len() != self.openrgb_host.len() {
+            self.openrgb_host = host.to_string();
         }
         if self.openrgb_port == 0 {
             self.openrgb_port = default_port();
         }
+        if self.webhook_port == Some(0) {
+            self.webhook_port = None;
+        }
+        self.webhook_token = self
+            .webhook_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
         self.wallpaper_brightness = self.wallpaper_brightness.clamp(1, 100);
         self.flow_fps = self.flow_fps.clamp(1, 60);
         self.flow_speed_ms = self.flow_speed_ms.clamp(100, 60_000);
@@ -458,7 +470,9 @@ mod tests {
                 "process_poll_ms": 10,
                 "wallpaper_poll_ms": 999999,
                 "latitude": 120.0,
-                "longitude": -200.0
+                "longitude": -200.0,
+                "webhook_port": 0,
+                "webhook_token": "   "
             }"#,
         )
         .unwrap();
@@ -473,6 +487,18 @@ mod tests {
         assert_eq!(loaded.wallpaper_poll_ms, 30_000);
         assert_eq!(loaded.latitude, None);
         assert_eq!(loaded.longitude, None);
+        assert_eq!(loaded.webhook_port, None);
+        assert_eq!(loaded.webhook_token, None);
+
+        fs::write(
+            &path,
+            r#"{"openrgb_host": " 192.168.1.10 ", "webhook_port": 8080, "webhook_token": " my-secret "}"#,
+        )
+        .unwrap();
+        let trimmed = load_settings_from(&path);
+        assert_eq!(trimmed.openrgb_host, "192.168.1.10");
+        assert_eq!(trimmed.webhook_port, Some(8080));
+        assert_eq!(trimmed.webhook_token.as_deref(), Some("my-secret"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
