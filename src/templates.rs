@@ -9,7 +9,6 @@ use crate::model::{
 pub struct RuleTemplate {
     pub id: &'static str,
     pub name: &'static str,
-    #[allow(dead_code)]
     pub description: &'static str,
 }
 

@@ -135,7 +135,9 @@ fn handle_webhook_request(
             if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             } else if name.eq_ignore_ascii_case("authorization") {
-                if let Some(tok) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
+                if let Some((scheme, tok)) = value.split_once(' ')
+                    && scheme.eq_ignore_ascii_case("bearer")
+                {
                     provided_token = Some(tok.trim());
                 }
             } else if name.eq_ignore_ascii_case("x-webhook-token") {
@@ -304,7 +306,7 @@ fn spawn_webhook_server(
 
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status                     Show rule counts, groups, and OpenRGB endpoint\n  --list-rules                 List all saved rules and their status\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status                     Show rule counts, groups, and OpenRGB endpoint\n  --list-rules                 List all saved rules and their status\n  --list-templates             List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -507,6 +509,36 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
             println!("[{state}] {}{grp} -> {}", r.name, r.action.summary());
         }
         return Some(ExitCode::SUCCESS);
+    }
+
+    if args.iter().any(|a| a == "--list-templates") {
+        for tpl in templates::RULE_TEMPLATES {
+            println!("{:<18} {} — {}", tpl.id, tpl.name, tpl.description);
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    if let Some(tpl_id) = flag_val("--add-template") {
+        let Some(rule) = templates::build_template_rule(&tpl_id) else {
+            let valid: Vec<&str> = templates::RULE_TEMPLATES.iter().map(|t| t.id).collect();
+            eprintln!(
+                "Error: unknown template \"{tpl_id}\". Available: {}",
+                valid.join(", ")
+            );
+            return Some(ExitCode::FAILURE);
+        };
+        let name = rule.name.clone();
+        let (rules, _) = new_shared_rules();
+        return Some(match app_state::add_rule(&rules, rule) {
+            Ok(()) => {
+                println!("Added template rule \"{name}\" ({tpl_id}).");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
     }
 
     if let Some(rule_query) = flag_val("--toggle-rule") {
@@ -740,7 +772,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         let (status, _, _) = handle_webhook_request(
-            "POST /color?hex=FF00AA&brightness=50 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\n\r\n",
+            "POST /color?hex=FF00AA&brightness=50 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: BEARER secret-token\r\n\r\n",
             Some("secret-token"),
             &tx,
             &rules,
