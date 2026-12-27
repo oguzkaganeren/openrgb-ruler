@@ -337,6 +337,81 @@ fn print_usage() {
     );
 }
 
+const CLI_VALUE_FLAGS: &[&str] = &[
+    "--run-rule",
+    "--toggle-rule",
+    "--group",
+    "--profile",
+    "--color",
+    "--brightness",
+    "--pause",
+    "--add-template",
+    "--export",
+    "--import",
+];
+
+const CLI_BOOL_FLAGS: &[&str] = &[
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+    "--tray",
+    "--off",
+    "--sync-wallpaper",
+    "--resume",
+    "--status",
+    "--list-rules",
+    "--list-templates",
+    "--backup",
+    "--install-service",
+];
+
+fn validate_cli_args(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if CLI_BOOL_FLAGS.contains(&arg) {
+            i += 1;
+            continue;
+        }
+        if CLI_VALUE_FLAGS.contains(&arg) {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for {arg}"));
+            };
+            if val.trim().is_empty() || val.starts_with("--") {
+                return Err(format!("missing value for {arg}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=')
+            && CLI_VALUE_FLAGS.contains(&flag)
+        {
+            if val.trim().is_empty() {
+                return Err(format!("missing value for {flag}"));
+            }
+            i += 1;
+            continue;
+        }
+        return Err(format!("unknown argument \"{arg}\" (run with --help for usage)"));
+    }
+    Ok(())
+}
+
+fn flag_val_from(args: &[String], flag: &str) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some((k, v)) = a.split_once('=')
+            && k == flag
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -348,12 +423,12 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         return Some(ExitCode::SUCCESS);
     }
 
-    let flag_val = |flag: &str| -> Option<String> {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
+    if let Err(err) = validate_cli_args(&args) {
+        eprintln!("Error: {err}");
+        return Some(ExitCode::FAILURE);
+    }
+
+    let flag_val = |flag: &str| -> Option<String> { flag_val_from(&args, flag) };
 
     if let Some(path) = flag_val("--export") {
         let (rules, _) = new_shared_rules();
@@ -466,10 +541,16 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
             eprintln!("Error: invalid hex color \"{hex_raw}\"");
             return Some(ExitCode::FAILURE);
         };
-        let percent = flag_val("--brightness")
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(100)
-            .clamp(1, 100);
+        let percent = match flag_val("--brightness") {
+            None => 100u8,
+            Some(v) => match v.trim().parse::<u8>() {
+                Ok(p) if (1..=100).contains(&p) => p,
+                _ => {
+                    eprintln!("Error: invalid brightness \"{v}\" (expected 1-100)");
+                    return Some(ExitCode::FAILURE);
+                }
+            },
+        };
         if instance::send_command(&format!("COLOR {hex} {percent}")).is_ok() {
             return Some(ExitCode::SUCCESS);
         }
@@ -757,6 +838,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_arg_validation_rejects_unknown_flags_and_missing_values() {
+        let s = |items: &[&str]| -> Vec<String> { items.iter().map(|v| (*v).to_string()).collect() };
+
+        assert!(validate_cli_args(&s(&[])).is_ok());
+        assert!(validate_cli_args(&s(&["--tray"])).is_ok());
+        assert!(validate_cli_args(&s(&["--color", "06B6D4", "--brightness", "80"])).is_ok());
+        assert!(validate_cli_args(&s(&["--color=06B6D4", "--brightness=80"])).is_ok());
+        assert_eq!(
+            flag_val_from(&s(&["--color=06B6D4"]), "--color").as_deref(),
+            Some("06B6D4")
+        );
+
+        assert!(validate_cli_args(&s(&["--color"])).is_err());
+        assert!(validate_cli_args(&s(&["--color="])).is_err());
+        assert!(validate_cli_args(&s(&["--color", "--off"])).is_err());
+        assert!(validate_cli_args(&s(&["--add-template"])).is_err());
+        assert!(validate_cli_args(&s(&["--bogus"])).is_err());
+        assert!(validate_cli_args(&s(&["unexpected-positional"])).is_err());
+    }
 
     #[test]
     fn percent_decode_query_handles_utf8_hex_and_malformed_sequences() {
