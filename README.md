@@ -91,8 +91,10 @@ cargo build --release
 ./target/release/openrgb-ruler --off
 ./target/release/openrgb-ruler --pause 60
 ./target/release/openrgb-ruler --resume
-./target/release/openrgb-ruler --status
-./target/release/openrgb-ruler --list-rules
+./target/release/openrgb-ruler --status [--json]
+./target/release/openrgb-ruler --list-rules [--json]
+./target/release/openrgb-ruler --list-templates [--json]
+./target/release/openrgb-ruler --add-template night-mode
 ./target/release/openrgb-ruler --backup
 ./target/release/openrgb-ruler --export rules-backup.json
 ./target/release/openrgb-ruler --import rules-backup.json

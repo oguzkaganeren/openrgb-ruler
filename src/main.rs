@@ -332,7 +332,7 @@ fn spawn_webhook_server(
 
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status                     Show rule counts, groups, and OpenRGB endpoint\n  --list-rules                 List all saved rules and their status\n  --list-templates             List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -362,15 +362,23 @@ const CLI_BOOL_FLAGS: &[&str] = &[
     "--status",
     "--list-rules",
     "--list-templates",
+    "--json",
     "--backup",
     "--install-service",
 ];
 
 fn validate_cli_args(args: &[String]) -> Result<(), String> {
     let mut i = 0;
+    let mut has_json = false;
+    let mut supports_json = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if CLI_BOOL_FLAGS.contains(&arg) {
+            if arg == "--json" {
+                has_json = true;
+            } else if matches!(arg, "--status" | "--list-rules" | "--list-templates") {
+                supports_json = true;
+            }
             i += 1;
             continue;
         }
@@ -394,6 +402,11 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             continue;
         }
         return Err(format!("unknown argument \"{arg}\" (run with --help for usage)"));
+    }
+    if has_json && !supports_json {
+        return Err(
+            "--json can only be used with --status, --list-rules, or --list-templates".to_string(),
+        );
     }
     Ok(())
 }
@@ -587,11 +600,29 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         });
     }
 
+    let as_json = args.iter().any(|a| a == "--json");
+
     if args.iter().any(|a| a == "--status") {
         let (rules, _) = new_shared_rules();
         let all = app_state::get_rules(&rules);
         let active = all.iter().filter(|r| r.enabled).count();
         let groups = app_state::list_groups(&rules);
+        if as_json {
+            let payload = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "active_rules": active,
+                "total_rules": all.len(),
+                "groups": groups,
+                "openrgb_host": settings.openrgb_host,
+                "openrgb_port": settings.openrgb_port,
+                "webhook_port": settings.webhook_port.filter(|&p| p > 0),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+            );
+            return Some(ExitCode::SUCCESS);
+        }
         println!("OpenRGB Ruler {}", env!("CARGO_PKG_VERSION"));
         println!("Rules: {active} / {} active", all.len());
         if !groups.is_empty() {
@@ -606,7 +637,27 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
 
     if args.iter().any(|a| a == "--list-rules") {
         let (rules, _) = new_shared_rules();
-        for r in app_state::get_rules(&rules) {
+        let all = app_state::get_rules(&rules);
+        if as_json {
+            let items: Vec<_> = all
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "enabled": r.enabled,
+                        "group": r.group,
+                        "action": r.action.summary(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
+            return Some(ExitCode::SUCCESS);
+        }
+        for r in all {
             let state = if r.enabled { "ON " } else { "OFF" };
             let grp = r
                 .group
@@ -619,6 +670,23 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
     }
 
     if args.iter().any(|a| a == "--list-templates") {
+        if as_json {
+            let items: Vec<_> = templates::RULE_TEMPLATES
+                .iter()
+                .map(|tpl| {
+                    serde_json::json!({
+                        "id": tpl.id,
+                        "name": tpl.name,
+                        "description": tpl.description,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
+            return Some(ExitCode::SUCCESS);
+        }
         for tpl in templates::RULE_TEMPLATES {
             println!("{:<18} {} — {}", tpl.id, tpl.name, tpl.description);
         }
@@ -847,10 +915,16 @@ mod tests {
         assert!(validate_cli_args(&s(&["--tray"])).is_ok());
         assert!(validate_cli_args(&s(&["--color", "06B6D4", "--brightness", "80"])).is_ok());
         assert!(validate_cli_args(&s(&["--color=06B6D4", "--brightness=80"])).is_ok());
+        assert!(validate_cli_args(&s(&["--status", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-rules", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-templates", "--json"])).is_ok());
         assert_eq!(
             flag_val_from(&s(&["--color=06B6D4"]), "--color").as_deref(),
             Some("06B6D4")
         );
+
+        assert!(validate_cli_args(&s(&["--json"])).is_err());
+        assert!(validate_cli_args(&s(&["--off", "--json"])).is_err());
 
         assert!(validate_cli_args(&s(&["--color"])).is_err());
         assert!(validate_cli_args(&s(&["--color="])).is_err());
