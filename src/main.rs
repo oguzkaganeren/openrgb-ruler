@@ -135,7 +135,7 @@ fn handle_webhook_request(
             if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             } else if name.eq_ignore_ascii_case("authorization") {
-                if let Some((scheme, tok)) = value.split_once(' ')
+                if let Some((scheme, tok)) = value.split_once(char::is_whitespace)
                     && scheme.eq_ignore_ascii_case("bearer")
                 {
                     provided_token = Some(tok.trim());
@@ -224,15 +224,27 @@ fn handle_webhook_request(
             let _ = tray_tx.send(TrayCmd::Pause(0));
             ("200 OK", "{\"ok\":true}".to_string())
         }
-        "/pause" => {
-            let mins = get_param("mins")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15);
-            let _ = tray_tx.send(TrayCmd::Pause(mins.saturating_mul(60)));
-            ("200 OK", "{\"ok\":true}".to_string())
-        }
+        "/pause" => match get_param("mins") {
+            None => {
+                let _ = tray_tx.send(TrayCmd::Pause(15 * 60));
+                ("200 OK", "{\"ok\":true}".to_string())
+            }
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(mins) if mins >= 1 => {
+                    let _ = tray_tx.send(TrayCmd::Pause(mins.saturating_mul(60)));
+                    ("200 OK", "{\"ok\":true}".to_string())
+                }
+                _ => (
+                    "400 Bad Request",
+                    "{\"error\":\"invalid mins param (expected positive integer)\"}".to_string(),
+                ),
+            },
+        },
         "/run" => {
-            if let Some(name) = get_param("rule").filter(|s| !s.is_empty()) {
+            if let Some(name) = get_param("rule")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
                 let _ = tray_tx.send(TrayCmd::RunRule(name));
                 ("200 OK", "{\"ok\":true}".to_string())
             } else {
@@ -240,7 +252,10 @@ fn handle_webhook_request(
             }
         }
         "/group" => {
-            if let Some(name) = get_param("name").filter(|s| !s.is_empty()) {
+            if let Some(name) = get_param("name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
                 let _ = tray_tx.send(TrayCmd::ActivateGroup(name));
                 ("200 OK", "{\"ok\":true}".to_string())
             } else {
@@ -249,12 +264,23 @@ fn handle_webhook_request(
         }
         "/color" => {
             if let Some(hex) = get_param("hex").and_then(|h| normalize_hex(&h)) {
-                let percent = get_param("brightness")
-                    .and_then(|p| p.parse::<u8>().ok())
-                    .unwrap_or(100)
-                    .clamp(1, 100);
-                let _ = tray_tx.send(TrayCmd::SetColor { hex, percent });
-                ("200 OK", "{\"ok\":true}".to_string())
+                let percent = match get_param("brightness") {
+                    None => Ok(100u8),
+                    Some(raw) => match raw.trim().parse::<u8>() {
+                        Ok(p) if (1..=100).contains(&p) => Ok(p),
+                        _ => Err(()),
+                    },
+                };
+                match percent {
+                    Ok(percent) => {
+                        let _ = tray_tx.send(TrayCmd::SetColor { hex, percent });
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    }
+                    Err(()) => (
+                        "400 Bad Request",
+                        "{\"error\":\"invalid brightness param (expected 1-100)\"}".to_string(),
+                    ),
+                }
             } else {
                 ("400 Bad Request", "{\"error\":\"invalid hex param\"}".to_string())
             }
@@ -782,5 +808,46 @@ mod tests {
             rx.try_recv(),
             Ok(TrayCmd::SetColor { ref hex, percent: 50 }) if hex == "FF00AA"
         ));
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /pause?mins=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "400 Bad Request");
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /pause?mins=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "400 Bad Request");
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /color?hex=FF00AA&brightness=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "400 Bad Request");
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /run?rule=%20%20 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "400 Bad Request");
+
+        let (status, _, _) = handle_webhook_request(
+            "POST /group?name=+ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            None,
+            &tx,
+            &rules,
+        );
+        assert_eq!(status, "400 Bad Request");
+        assert!(rx.try_recv().is_err());
     }
 }
