@@ -287,3 +287,37 @@ fn parses_portal_color_scheme_and_accent_color() {
     let invalid = zbus::Variant::from((f64::NAN, 0.2f64, 0.3f64));
     assert_eq!(parse_accent_color_value(&invalid), None);
 }
+
+#[test]
+fn active_group_condition_checks_enabled_rules_in_group() {
+    let make = |id: &str, group: Option<&str>, enabled: bool| Rule {
+        id: id.into(),
+        name: id.into(),
+        enabled,
+        triggers: vec![Trigger::WallpaperChanged],
+        action: RgbAction::TurnOff,
+        device_target: DeviceTarget::All,
+        conditions: vec![],
+        stop_on_match: false,
+        run_on_startup: true,
+        delay_secs: 0,
+        cooldown_secs: 0,
+        group: group.map(ToString::to_string),
+        restore_on_exit: false,
+    };
+
+    let rules = vec![
+        make("work", Some("Work"), false),
+        make("gaming", Some("Gaming"), true),
+    ];
+    let gaming_cond = [RuleCondition::ActiveGroup {
+        group: "gaming".into(),
+    }];
+    let work_cond = [RuleCondition::ActiveGroup {
+        group: "Work".into(),
+    }];
+
+    assert!(conditions_hold_with_rules(&gaming_cond, 12 * 60, false, None, &rules));
+    assert!(!conditions_hold_with_rules(&work_cond, 12 * 60, false, None, &rules));
+    assert!(!conditions_hold_with_rules(&gaming_cond, 12 * 60, false, None, &[]));
+}

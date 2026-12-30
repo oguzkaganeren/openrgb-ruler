@@ -102,34 +102,6 @@ fn eval_single_condition(
     }
 }
 
-pub(super) fn conditions_hold(
-    conditions: &[RuleCondition],
-    now_min: u16,
-    is_locked: bool,
-    running_procs: Option<&HashSet<String>>,
-) -> bool {
-    let now_weekday = Local::now().weekday().num_days_from_sunday() as u8;
-    let needs_power = conditions
-        .iter()
-        .any(|c| matches!(c, RuleCondition::PowerSource { .. } | RuleCondition::BatteryLevel { .. }));
-    let power_state = if needs_power {
-        read_power_supply_state()
-    } else {
-        (None, None)
-    };
-    conditions.iter().all(|cond| {
-        eval_single_condition(
-            cond,
-            now_min,
-            now_weekday,
-            is_locked,
-            running_procs,
-            &[],
-            power_state,
-        )
-    })
-}
-
 pub(super) fn conditions_hold_with_rules(
     conditions: &[RuleCondition],
     now_min: u16,
@@ -583,7 +555,13 @@ pub(super) async fn reconcile_on_startup(
         .map(|(_, id)| id);
 
     for r in startup_rules {
-        if !conditions_hold(&r.conditions, now_min, is_locked, running_procs.as_ref()) {
+        if !conditions_hold_with_rules(
+            &r.conditions,
+            now_min,
+            is_locked,
+            running_procs.as_ref(),
+            &snapshot,
+        ) {
             continue;
         }
         let reason = r.triggers.iter().find_map(|t| match t {
