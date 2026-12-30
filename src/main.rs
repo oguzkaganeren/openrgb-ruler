@@ -371,6 +371,8 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     let mut has_json = false;
     let mut supports_json = false;
+    let mut has_color = false;
+    let mut has_brightness = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if CLI_BOOL_FLAGS.contains(&arg) {
@@ -389,6 +391,11 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             if val.trim().is_empty() || val.starts_with("--") {
                 return Err(format!("missing value for {arg}"));
             }
+            if arg == "--color" {
+                has_color = true;
+            } else if arg == "--brightness" {
+                has_brightness = true;
+            }
             i += 2;
             continue;
         }
@@ -397,6 +404,11 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
         {
             if val.trim().is_empty() {
                 return Err(format!("missing value for {flag}"));
+            }
+            if flag == "--color" {
+                has_color = true;
+            } else if flag == "--brightness" {
+                has_brightness = true;
             }
             i += 1;
             continue;
@@ -408,7 +420,19 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             "--json can only be used with --status, --list-rules, or --list-templates".to_string(),
         );
     }
+    if has_brightness && !has_color {
+        return Err("--brightness can only be used with --color".to_string());
+    }
     Ok(())
+}
+
+fn parse_pause_minutes(raw: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(mins) if mins >= 1 => Ok(mins),
+        _ => Err(format!(
+            "invalid minutes value \"{raw}\" (expected positive integer; use --resume to unpause)"
+        )),
+    }
 }
 
 fn flag_val_from(args: &[String], flag: &str) -> Option<String> {
@@ -446,7 +470,7 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
     if let Some(path) = flag_val("--export") {
         let (rules, _) = new_shared_rules();
         return Some(match app_state::export_rules_json(&rules).and_then(|json| {
-            fs::write(&path, json).map_err(|e| format!("Failed to write {path}: {e}"))
+            config::write_file_atomic(std::path::Path::new(&path), json.as_bytes())
         }) {
             Ok(()) => {
                 println!("Exported rules to {path}");
@@ -751,9 +775,12 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
     }
 
     if let Some(mins_str) = flag_val("--pause") {
-        let Ok(mins) = mins_str.parse::<u64>() else {
-            eprintln!("Error: invalid minutes value \"{mins_str}\"");
-            return Some(ExitCode::FAILURE);
+        let mins = match parse_pause_minutes(&mins_str) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return Some(ExitCode::FAILURE);
+            }
         };
         let secs = mins.saturating_mul(60);
         if instance::send_command(&format!("PAUSE {secs}")).is_ok() {
@@ -925,6 +952,11 @@ mod tests {
 
         assert!(validate_cli_args(&s(&["--json"])).is_err());
         assert!(validate_cli_args(&s(&["--off", "--json"])).is_err());
+        assert!(validate_cli_args(&s(&["--brightness", "50"])).is_err());
+        assert!(validate_cli_args(&s(&["--brightness=50", "--off"])).is_err());
+        assert_eq!(parse_pause_minutes("15"), Ok(15));
+        assert!(parse_pause_minutes("0").is_err());
+        assert!(parse_pause_minutes("abc").is_err());
 
         assert!(validate_cli_args(&s(&["--color"])).is_err());
         assert!(validate_cli_args(&s(&["--color="])).is_err());
