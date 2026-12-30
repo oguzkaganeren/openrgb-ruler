@@ -332,7 +332,7 @@ fn spawn_webhook_server(
 
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-groups [--json]       List all configured rule groups and counts\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -361,6 +361,7 @@ const CLI_BOOL_FLAGS: &[&str] = &[
     "--resume",
     "--status",
     "--list-rules",
+    "--list-groups",
     "--list-templates",
     "--json",
     "--backup",
@@ -378,7 +379,10 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
         if CLI_BOOL_FLAGS.contains(&arg) {
             if arg == "--json" {
                 has_json = true;
-            } else if matches!(arg, "--status" | "--list-rules" | "--list-templates") {
+            } else if matches!(
+                arg,
+                "--status" | "--list-rules" | "--list-groups" | "--list-templates"
+            ) {
                 supports_json = true;
             }
             i += 1;
@@ -417,7 +421,8 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     }
     if has_json && !supports_json {
         return Err(
-            "--json can only be used with --status, --list-rules, or --list-templates".to_string(),
+            "--json can only be used with --status, --list-rules, --list-groups, or --list-templates"
+                .to_string(),
         );
     }
     if has_brightness && !has_color {
@@ -433,6 +438,36 @@ fn parse_pause_minutes(raw: &str) -> Result<u64, String> {
             "invalid minutes value \"{raw}\" (expected positive integer; use --resume to unpause)"
         )),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GroupSummary {
+    name: String,
+    active: usize,
+    total: usize,
+}
+
+fn summarize_groups(rules: &[model::Rule]) -> Vec<GroupSummary> {
+    let mut counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for r in rules {
+        let Some(name) = r.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) else {
+            continue;
+        };
+        let entry = counts.entry(name.to_string()).or_insert((0, 0));
+        if r.enabled {
+            entry.0 += 1;
+        }
+        entry.1 += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, (active, total))| GroupSummary {
+            name,
+            active,
+            total,
+        })
+        .collect()
 }
 
 fn flag_val_from(args: &[String], flag: &str) -> Option<String> {
@@ -693,6 +728,37 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         return Some(ExitCode::SUCCESS);
     }
 
+    if args.iter().any(|a| a == "--list-groups") {
+        let (rules, _) = new_shared_rules();
+        let all = app_state::get_rules(&rules);
+        let summaries = summarize_groups(&all);
+        if as_json {
+            let items: Vec<_> = summaries
+                .iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "name": g.name,
+                        "active": g.active,
+                        "total": g.total,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+            );
+            return Some(ExitCode::SUCCESS);
+        }
+        if summaries.is_empty() {
+            println!("No rule groups configured.");
+        } else {
+            for g in summaries {
+                println!("{:<20} ({} / {} active)", g.name, g.active, g.total);
+            }
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
     if args.iter().any(|a| a == "--list-templates") {
         if as_json {
             let items: Vec<_> = templates::RULE_TEMPLATES
@@ -944,6 +1010,7 @@ mod tests {
         assert!(validate_cli_args(&s(&["--color=06B6D4", "--brightness=80"])).is_ok());
         assert!(validate_cli_args(&s(&["--status", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-rules", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-groups", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-templates", "--json"])).is_ok());
         assert_eq!(
             flag_val_from(&s(&["--color=06B6D4"]), "--color").as_deref(),
@@ -1057,5 +1124,46 @@ mod tests {
         );
         assert_eq!(status, "400 Bad Request");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn summarize_groups_counts_active_and_total_sorted() {
+        let make = |id: &str, group: Option<&str>, enabled: bool| model::Rule {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            triggers: vec![model::Trigger::SystemLock],
+            action: RgbAction::TurnOff,
+            device_target: DeviceTarget::All,
+            conditions: vec![],
+            stop_on_match: false,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: 0,
+            group: group.map(ToString::to_string),
+            restore_on_exit: false,
+        };
+        let rules = vec![
+            make("g", None, true),
+            make("w1", Some("Work"), true),
+            make("w2", Some(" Work "), false),
+            make("gm", Some("Gaming"), true),
+            make("blank", Some("   "), true),
+        ];
+        assert_eq!(
+            summarize_groups(&rules),
+            vec![
+                GroupSummary {
+                    name: "Gaming".into(),
+                    active: 1,
+                    total: 1,
+                },
+                GroupSummary {
+                    name: "Work".into(),
+                    active: 1,
+                    total: 2,
+                },
+            ]
+        );
     }
 }
