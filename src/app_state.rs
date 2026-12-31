@@ -234,16 +234,19 @@ pub fn generate_id() -> String {
 
 pub fn list_groups(state: &SharedRules) -> Vec<String> {
     let rules = read_lock(state);
-    let mut groups: Vec<String> = rules
+    let mut by_lower: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for g in rules
         .iter()
         .filter_map(|r| r.group.as_deref())
         .map(str::trim)
         .filter(|g| !g.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups
+    {
+        by_lower
+            .entry(g.to_ascii_lowercase())
+            .or_insert_with(|| g.to_string());
+    }
+    by_lower.into_values().collect()
 }
 
 /// Pure helper to toggle rules belonging to `target_group` on and other named groups off.
@@ -346,5 +349,15 @@ mod tests {
         assert!(rules[0].enabled, "global rule must remain untouched");
         assert!(!rules[1].enabled, "other group should be paused");
         assert!(rules[2].enabled, "target group should be enabled");
+
+        let shared = Arc::new(RwLock::new(vec![
+            make("w1", Some("Work"), true),
+            make("w2", Some("work"), false),
+            make("g1", Some("Gaming"), true),
+        ]));
+        assert_eq!(
+            list_groups(&shared),
+            vec!["Gaming".to_string(), "Work".to_string()]
+        );
     }
 }

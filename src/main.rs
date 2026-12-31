@@ -374,16 +374,22 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     let mut supports_json = false;
     let mut has_color = false;
     let mut has_brightness = false;
+    let mut action_count = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
         if CLI_BOOL_FLAGS.contains(&arg) {
             if arg == "--json" {
                 has_json = true;
-            } else if matches!(
-                arg,
-                "--status" | "--list-rules" | "--list-groups" | "--list-templates"
-            ) {
-                supports_json = true;
+            } else {
+                if matches!(
+                    arg,
+                    "--status" | "--list-rules" | "--list-groups" | "--list-templates"
+                ) {
+                    supports_json = true;
+                }
+                if !matches!(arg, "-h" | "--help" | "-V" | "--version") {
+                    action_count += 1;
+                }
             }
             i += 1;
             continue;
@@ -397,8 +403,11 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             }
             if arg == "--color" {
                 has_color = true;
+                action_count += 1;
             } else if arg == "--brightness" {
                 has_brightness = true;
+            } else {
+                action_count += 1;
             }
             i += 2;
             continue;
@@ -411,13 +420,19 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             }
             if flag == "--color" {
                 has_color = true;
+                action_count += 1;
             } else if flag == "--brightness" {
                 has_brightness = true;
+            } else {
+                action_count += 1;
             }
             i += 1;
             continue;
         }
         return Err(format!("unknown argument \"{arg}\" (run with --help for usage)"));
+    }
+    if action_count > 1 {
+        return Err("conflicting CLI commands specified (run with --help for usage)".to_string());
     }
     if has_json && !supports_json {
         return Err(
@@ -448,21 +463,24 @@ struct GroupSummary {
 }
 
 fn summarize_groups(rules: &[model::Rule]) -> Vec<GroupSummary> {
-    let mut counts: std::collections::BTreeMap<String, (usize, usize)> =
+    let mut counts: std::collections::BTreeMap<String, (String, usize, usize)> =
         std::collections::BTreeMap::new();
     for r in rules {
         let Some(name) = r.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) else {
             continue;
         };
-        let entry = counts.entry(name.to_string()).or_insert((0, 0));
+        let key = name.to_ascii_lowercase();
+        let entry = counts
+            .entry(key)
+            .or_insert_with(|| (name.to_string(), 0, 0));
         if r.enabled {
-            entry.0 += 1;
+            entry.1 += 1;
         }
-        entry.1 += 1;
+        entry.2 += 1;
     }
     counts
-        .into_iter()
-        .map(|(name, (active, total))| GroupSummary {
+        .into_values()
+        .map(|(name, active, total)| GroupSummary {
             name,
             active,
             total,
@@ -1031,6 +1049,10 @@ mod tests {
         assert!(validate_cli_args(&s(&["--add-template"])).is_err());
         assert!(validate_cli_args(&s(&["--bogus"])).is_err());
         assert!(validate_cli_args(&s(&["unexpected-positional"])).is_err());
+        assert!(validate_cli_args(&s(&["--off", "--color", "06B6D4"])).is_err());
+        assert!(validate_cli_args(&s(&["--status", "--list-rules"])).is_err());
+        assert!(validate_cli_args(&s(&["--tray", "--off"])).is_err());
+        assert!(validate_cli_args(&s(&["--export", "a.json", "--import", "b.json"])).is_err());
     }
 
     #[test]
@@ -1146,7 +1168,7 @@ mod tests {
         let rules = vec![
             make("g", None, true),
             make("w1", Some("Work"), true),
-            make("w2", Some(" Work "), false),
+            make("w2", Some(" work "), false),
             make("gm", Some("Gaming"), true),
             make("blank", Some("   "), true),
         ];
