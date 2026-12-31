@@ -83,6 +83,7 @@ cargo build --release
 # Trigger actions via CLI (forwards to the running instance, or executes directly)
 ./target/release/openrgb-ruler --run-rule "Gaming"
 ./target/release/openrgb-ruler --toggle-rule "Gaming"
+./target/release/openrgb-ruler --delete-rule "Gaming"
 ./target/release/openrgb-ruler --group "Work"
 ./target/release/openrgb-ruler --install-service
 ./target/release/openrgb-ruler --profile "Night"

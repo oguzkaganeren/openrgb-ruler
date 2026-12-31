@@ -332,7 +332,7 @@ fn spawn_webhook_server(
 
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-groups [--json]       List all configured rule groups and counts\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --delete-rule <NAME_OR_ID>   Delete a saved rule from rules.json\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-groups [--json]       List all configured rule groups and counts\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -340,6 +340,7 @@ fn print_usage() {
 const CLI_VALUE_FLAGS: &[&str] = &[
     "--run-rule",
     "--toggle-rule",
+    "--delete-rule",
     "--group",
     "--profile",
     "--color",
@@ -486,6 +487,27 @@ fn summarize_groups(rules: &[model::Rule]) -> Vec<GroupSummary> {
             total,
         })
         .collect()
+}
+
+fn resolve_unique_rule_by_query<'a>(
+    rules: &'a [model::Rule],
+    query: &str,
+) -> Result<&'a model::Rule, String> {
+    let q = query.trim();
+    if let Some(by_id) = rules.iter().find(|r| r.id == q) {
+        return Ok(by_id);
+    }
+    let matches: Vec<&model::Rule> = rules
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case(q))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("rule \"{query}\" not found")),
+        [single] => Ok(*single),
+        _ => Err(format!(
+            "multiple rules match \"{query}\"; pass the rule ID from --list-rules --json"
+        )),
+    }
 }
 
 fn flag_val_from(args: &[String], flag: &str) -> Option<String> {
@@ -858,6 +880,28 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         });
     }
 
+    if let Some(rule_query) = flag_val("--delete-rule") {
+        let (rules, _) = new_shared_rules();
+        let all = app_state::get_rules(&rules);
+        let found = match resolve_unique_rule_by_query(&all, &rule_query) {
+            Ok(rule) => (rule.id.clone(), rule.name.clone()),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return Some(ExitCode::FAILURE);
+            }
+        };
+        return Some(match app_state::delete_rule(&rules, &found.0) {
+            Ok(()) => {
+                println!("Deleted rule \"{}\" ({}).", found.1, found.0);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+
     if let Some(mins_str) = flag_val("--pause") {
         let mins = match parse_pause_minutes(&mins_str) {
             Ok(m) => m,
@@ -1030,6 +1074,10 @@ mod tests {
         assert!(validate_cli_args(&s(&["--list-rules", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-groups", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-templates", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--delete-rule", "Gaming"])).is_ok());
+        assert!(validate_cli_args(&s(&["--delete-rule=rule-1"])).is_ok());
+        assert!(validate_cli_args(&s(&["--delete-rule"])).is_err());
+        assert!(validate_cli_args(&s(&["--delete-rule", "Gaming", "--off"])).is_err());
         assert_eq!(
             flag_val_from(&s(&["--color=06B6D4"]), "--color").as_deref(),
             Some("06B6D4")
@@ -1187,5 +1235,39 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn resolve_unique_rule_handles_id_name_missing_and_ambiguous() {
+        let make = |id: &str, name: &str| model::Rule {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            triggers: vec![model::Trigger::SystemLock],
+            action: RgbAction::TurnOff,
+            device_target: DeviceTarget::All,
+            conditions: vec![],
+            stop_on_match: false,
+            run_on_startup: false,
+            delay_secs: 0,
+            cooldown_secs: 0,
+            group: None,
+            restore_on_exit: false,
+        };
+        let rules = vec![
+            make("id-1", "Night Mode"),
+            make("id-2", "Gaming"),
+            make("id-3", "gaming"),
+        ];
+        assert_eq!(
+            resolve_unique_rule_by_query(&rules, "night mode").unwrap().id,
+            "id-1"
+        );
+        assert_eq!(
+            resolve_unique_rule_by_query(&rules, "id-3").unwrap().id,
+            "id-3"
+        );
+        assert!(resolve_unique_rule_by_query(&rules, "Gaming").is_err());
+        assert!(resolve_unique_rule_by_query(&rules, "Missing").is_err());
     }
 }
