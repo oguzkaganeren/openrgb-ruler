@@ -96,6 +96,7 @@ cargo build --release
 ./target/release/openrgb-ruler --list-rules [--json]
 ./target/release/openrgb-ruler --list-groups [--json]
 ./target/release/openrgb-ruler --list-templates [--json]
+./target/release/openrgb-ruler --list-devices [--json]
 ./target/release/openrgb-ruler --add-template night-mode
 ./target/release/openrgb-ruler --backup
 ./target/release/openrgb-ruler --export rules-backup.json

@@ -332,7 +332,7 @@ fn spawn_webhook_server(
 
 fn print_usage() {
     println!(
-        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --delete-rule <NAME_OR_ID>   Delete a saved rule from rules.json\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-groups [--json]       List all configured rule groups and counts\n  --list-templates [--json]    List built-in rule templates\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
+        "OpenRGB Ruler {}\n\nUSAGE:\n  openrgb-ruler [OPTIONS]\n\nOPTIONS:\n  --tray                       Start minimized to the system tray\n  --run-rule <NAME_OR_ID>      Execute a saved rule (via running instance or directly)\n  --toggle-rule <NAME_OR_ID>   Enable/disable a saved rule\n  --delete-rule <NAME_OR_ID>   Delete a saved rule from rules.json\n  --group <NAME>               Activate a rule group\n  --profile <NAME>             Load an OpenRGB profile\n  --color <HEX>                Set solid RGB color (e.g. 06B6D4)\n  --brightness <1-100>         Brightness percentage for --color (default: 100)\n  --off                        Turn off all LEDs\n  --sync-wallpaper             Sync LEDs to the active desktop wallpaper\n  --pause <MINUTES>            Snooze automation on running instance\n  --resume                     Resume automation on running instance\n  --status [--json]            Show rule counts, groups, and OpenRGB endpoint\n  --list-rules [--json]        List all saved rules and their status\n  --list-groups [--json]       List all configured rule groups and counts\n  --list-templates [--json]    List built-in rule templates\n  --list-devices [--json]      List detected OpenRGB devices and zones\n  --add-template <ID>          Add a built-in rule template to rules.json\n  --backup                     Save a timestamped backup of rules.json\n  --export <PATH>              Export rules.json to a file\n  --import <PATH>              Import/merge rules from a JSON file\n  --install-service            Install systemd user service unit\n  -V, --version                Print version\n  -h, --help                   Print this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -364,6 +364,7 @@ const CLI_BOOL_FLAGS: &[&str] = &[
     "--list-rules",
     "--list-groups",
     "--list-templates",
+    "--list-devices",
     "--json",
     "--backup",
     "--install-service",
@@ -384,7 +385,11 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             } else {
                 if matches!(
                     arg,
-                    "--status" | "--list-rules" | "--list-groups" | "--list-templates"
+                    "--status"
+                        | "--list-rules"
+                        | "--list-groups"
+                        | "--list-templates"
+                        | "--list-devices"
                 ) {
                     supports_json = true;
                 }
@@ -437,7 +442,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     }
     if has_json && !supports_json {
         return Err(
-            "--json can only be used with --status, --list-rules, --list-groups, or --list-templates"
+            "--json can only be used with --status, --list-rules, --list-groups, --list-templates, or --list-devices"
                 .to_string(),
         );
     }
@@ -487,6 +492,53 @@ fn summarize_groups(rules: &[model::Rule]) -> Vec<GroupSummary> {
             total,
         })
         .collect()
+}
+
+fn format_devices_output(devices: &[model::RgbDevice], as_json: bool) -> String {
+    if as_json {
+        let items: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "total_leds": d.total_leds(),
+                    "zones": d.zones,
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string());
+    }
+    if devices.is_empty() {
+        return "No OpenRGB devices detected.".to_string();
+    }
+    let mut lines = Vec::new();
+    for dev in devices {
+        lines.push(format!(
+            "[{}] {} ({} LEDs, {} zone(s))",
+            dev.id,
+            dev.name,
+            dev.total_leds(),
+            dev.zones.len()
+        ));
+        for z in &dev.zones {
+            let resize = if z.is_resizable() {
+                format!(" [resizable {}-{}]", z.leds_min, z.leds_max)
+            } else {
+                String::new()
+            };
+            let color = z
+                .current_hex
+                .as_deref()
+                .map(|h| format!(" #{h}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "    zone {}: {} ({} LEDs){resize}{color}",
+                z.id, z.name, z.leds_count
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn resolve_unique_rule_by_query<'a>(
@@ -823,6 +875,20 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         return Some(ExitCode::SUCCESS);
     }
 
+    if args.iter().any(|a| a == "--list-devices") {
+        let (available, devices, _profiles, err) = openrgb::refresh_hardware();
+        openrgb::shutdown();
+        if !available || (devices.is_empty() && err.is_some()) {
+            eprintln!(
+                "Error: {}",
+                err.unwrap_or_else(|| "OpenRGB server/binary unavailable".to_string())
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        println!("{}", format_devices_output(&devices, as_json));
+        return Some(ExitCode::SUCCESS);
+    }
+
     if let Some(tpl_id) = flag_val("--add-template") {
         let Some(rule) = templates::build_template_rule(&tpl_id) else {
             let valid: Vec<&str> = templates::RULE_TEMPLATES.iter().map(|t| t.id).collect();
@@ -1074,6 +1140,9 @@ mod tests {
         assert!(validate_cli_args(&s(&["--list-rules", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-groups", "--json"])).is_ok());
         assert!(validate_cli_args(&s(&["--list-templates", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-devices"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-devices", "--json"])).is_ok());
+        assert!(validate_cli_args(&s(&["--list-devices", "--status"])).is_err());
         assert!(validate_cli_args(&s(&["--delete-rule", "Gaming"])).is_ok());
         assert!(validate_cli_args(&s(&["--delete-rule=rule-1"])).is_ok());
         assert!(validate_cli_args(&s(&["--delete-rule"])).is_err());
@@ -1269,5 +1338,50 @@ mod tests {
         );
         assert!(resolve_unique_rule_by_query(&rules, "Gaming").is_err());
         assert!(resolve_unique_rule_by_query(&rules, "Missing").is_err());
+    }
+
+    #[test]
+    fn format_devices_output_renders_text_and_json() {
+        assert_eq!(
+            format_devices_output(&[], false),
+            "No OpenRGB devices detected."
+        );
+        assert_eq!(format_devices_output(&[], true), "[]");
+
+        let devices = vec![model::RgbDevice {
+            id: 0,
+            name: "MSI Mystic Light".to_string(),
+            zones: vec![
+                model::RgbZone {
+                    id: 0,
+                    name: "JRAINBOW1".to_string(),
+                    leds_count: 16,
+                    leds_min: 0,
+                    leds_max: 120,
+                    current_hex: Some("06B6D4".to_string()),
+                },
+                model::RgbZone {
+                    id: 1,
+                    name: "Onboard LED".to_string(),
+                    leds_count: 4,
+                    leds_min: 4,
+                    leds_max: 4,
+                    current_hex: None,
+                },
+            ],
+        }];
+
+        let text = format_devices_output(&devices, false);
+        assert!(text.contains("[0] MSI Mystic Light (20 LEDs, 2 zone(s))"));
+        assert!(text.contains("zone 0: JRAINBOW1 (16 LEDs) [resizable 0-120] #06B6D4"));
+        assert!(text.contains("zone 1: Onboard LED (4 LEDs)"));
+
+        let json = format_devices_output(&devices, true);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "MSI Mystic Light");
+        assert_eq!(arr[0]["total_leds"], 20);
+        assert_eq!(arr[0]["zones"][0]["name"], "JRAINBOW1");
     }
 }
