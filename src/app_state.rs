@@ -250,11 +250,24 @@ pub fn list_groups(state: &SharedRules) -> Vec<String> {
 }
 
 /// Pure helper to toggle rules belonging to `target_group` on and other named groups off.
-/// Global rules (`group: None`) are left untouched. Returns `(enabled_in_target, changed)`.
-fn apply_group_activation(rules: &mut [Rule], target_group: &str) -> (usize, bool) {
+/// Global rules (`group: None`) are left untouched. Returns `Err` without mutating any rule
+/// when `target_group` is blank or matches no configured rule group.
+fn apply_group_activation(
+    rules: &mut [Rule],
+    target_group: &str,
+) -> Result<(usize, bool), String> {
     let target = target_group.trim();
     if target.is_empty() {
-        return (0, false);
+        return Err("Group name cannot be empty".to_string());
+    }
+    let has_target = rules.iter().any(|rule| {
+        rule.group
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|g| !g.is_empty() && g.eq_ignore_ascii_case(target))
+    });
+    if !has_target {
+        return Err(format!("Group \"{target}\" not found"));
     }
     let mut enabled_count = 0usize;
     let mut changed = false;
@@ -275,13 +288,21 @@ fn apply_group_activation(rules: &mut [Rule], target_group: &str) -> (usize, boo
             changed = true;
         }
     }
-    (enabled_count, changed)
+    Ok((enabled_count, changed))
 }
 
 /// Enable all rules belonging to `target_group` and pause rules belonging to any other named group.
 /// Rules with `group: None` (global rules) are left untouched.
 pub fn activate_group(state: &SharedRules, target_group: &str) -> Result<usize, String> {
-    mutate_and_save(state, |rules| apply_group_activation(rules, target_group))
+    let mut rules = write_lock(state);
+    let mut next = rules.clone();
+    let (enabled_count, changed) = apply_group_activation(&mut next, target_group)?;
+    if changed {
+        config::save_rules(&next)?;
+        push_undo_snapshot(rules.clone());
+        *rules = next;
+    }
+    Ok(enabled_count)
 }
 
 #[cfg(test)]
@@ -343,12 +364,18 @@ mod tests {
             make("game-1", Some("Gaming"), false),
         ];
 
-        let (count, changed) = apply_group_activation(&mut rules, "gaming");
+        let (count, changed) = apply_group_activation(&mut rules, "gaming").unwrap();
         assert_eq!(count, 1);
         assert!(changed);
         assert!(rules[0].enabled, "global rule must remain untouched");
         assert!(!rules[1].enabled, "other group should be paused");
         assert!(rules[2].enabled, "target group should be enabled");
+
+        // Unknown or blank groups must error without pausing existing active groups.
+        let snapshot = rules.clone();
+        assert!(apply_group_activation(&mut rules, "nonexistent").is_err());
+        assert!(apply_group_activation(&mut rules, "   ").is_err());
+        assert_eq!(rules, snapshot);
 
         let shared = Arc::new(RwLock::new(vec![
             make("w1", Some("Work"), true),

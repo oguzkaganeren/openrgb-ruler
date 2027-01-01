@@ -581,12 +581,12 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         }
         let (rules, _) = new_shared_rules();
         let all = app_state::get_rules(&rules);
-        let found = all
-            .into_iter()
-            .find(|r| r.id == rule_query || r.name.eq_ignore_ascii_case(&rule_query));
-        let Some(rule) = found else {
-            eprintln!("Error: rule \"{rule_query}\" not found");
-            return Some(ExitCode::FAILURE);
+        let rule = match resolve_unique_rule_by_query(&all, &rule_query) {
+            Ok(r) => r.clone(),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return Some(ExitCode::FAILURE);
+            }
         };
         let res = openrgb::execute_action(&rule.action, &rule.device_target);
         openrgb::shutdown();
@@ -852,19 +852,19 @@ fn try_handle_cli(settings: &AppSettings) -> Option<ExitCode> {
         }
         let (rules, _) = new_shared_rules();
         let all = app_state::get_rules(&rules);
-        let Some(found) = all
-            .iter()
-            .find(|r| r.id == rule_query || r.name.eq_ignore_ascii_case(&rule_query))
-        else {
-            eprintln!("Error: rule \"{rule_query}\" not found");
-            return Some(ExitCode::FAILURE);
+        let found = match resolve_unique_rule_by_query(&all, &rule_query) {
+            Ok(r) => (r.id.clone(), r.name.clone()),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return Some(ExitCode::FAILURE);
+            }
         };
-        let next_res = app_state::toggle_rule(&rules, &found.id);
+        let next_res = app_state::toggle_rule(&rules, &found.0);
         return Some(match next_res {
             Ok(Some(next)) => {
                 println!(
                     "Rule \"{}\" is now {}.",
-                    found.name,
+                    found.1,
                     if next { "enabled" } else { "paused" }
                 );
                 ExitCode::SUCCESS
